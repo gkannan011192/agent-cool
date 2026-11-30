@@ -205,7 +205,83 @@
     setTimeout(() => overlay.remove(), 1400);
   }
 
+  const CAPTCHA_WIDGET_SELECTORS = [
+    'iframe[src*="recaptcha"]',
+    'iframe[src*="hcaptcha.com"]',
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[src*="turnstile"]',
+    'iframe[src*="arkoselabs"]',
+    'iframe[src*="funcaptcha"]',
+    '.g-recaptcha',
+    '.h-captcha',
+    '.cf-turnstile',
+    '[data-sitekey]',
+  ].join(',');
+
+  const CAPTCHA_PATTERN = /\b(re|h)?captcha\b|turnstile|arkose|funcaptcha/i;
+
+  function detectHumanVerification() {
+    const widgetNodes = Array.from(document.querySelectorAll(CAPTCHA_WIDGET_SELECTORS));
+    for (const node of widgetNodes) {
+      if (node.closest('.grecaptcha-badge')) continue;
+      const src = node.getAttribute('src') || '';
+      if (/size=invisible/i.test(src)) continue;
+      if (!isVisible(node)) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width >= 24 && rect.height >= 24) {
+        return {
+          detected: true,
+          reason: 'A CAPTCHA or human-verification widget is visible on this page.',
+        };
+      }
+    }
+
+    const title = cleanText(document.title, 160);
+    if (/^(just a moment\.\.\.|attention required!?|security check|verify you are human|human verification)/i.test(title)) {
+      return {
+        detected: true,
+        reason: 'Browser verification challenge page detected ("' + title + '").',
+      };
+    }
+
+    const bodyText = cleanText(document.body?.innerText || '', 2600);
+    if (
+      bodyText.length < 2500 &&
+      /\b(verify you are human|complete the captcha|i am not a robot|i'm not a robot|checking your browser before accessing)\b/i.test(
+        bodyText
+      )
+    ) {
+      return {
+        detected: true,
+        reason: 'Human verification prompt detected on this page.',
+      };
+    }
+
+    return { detected: false };
+  }
+
+  function isCaptchaElement(el, args) {
+    if (args?.selector && CAPTCHA_PATTERN.test(String(args.selector))) return true;
+    if (!el) return false;
+    if (el.closest('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]')) return true;
+
+    const attrs = [
+      el.id,
+      el.getAttribute('name'),
+      typeof el.className === 'string' ? el.className : '',
+      el.getAttribute('aria-label'),
+      el.getAttribute('placeholder'),
+      el.getAttribute('src'),
+      el.getAttribute('title'),
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    return CAPTCHA_PATTERN.test(attrs);
+  }
+
   function capturePageContext(includeText = true) {
+    const verification = detectHumanVerification();
     const nodes = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
     const elements = [];
     let counter = 1;
@@ -213,6 +289,7 @@
     for (const node of nodes) {
       if (node.closest('[data-browserpilot-ignore="true"]')) continue;
       if (!isVisible(node)) continue;
+      if (isCaptchaElement(node)) continue;
       const id = 'e' + counter++;
       node.setAttribute('data-browserpilot-id', id);
       const tag = node.tagName.toLowerCase();
@@ -264,6 +341,12 @@
       },
       elementCount: elements.length,
       elements,
+      ...(verification.detected
+        ? {
+            humanVerificationRequired: true,
+            humanVerificationReason: verification.reason,
+          }
+        : {}),
       ...(includeText ? { textPreview } : {}),
     };
   }
@@ -308,7 +391,23 @@
 
       case 'click_element': {
         const el = findEl(args.agentId, args.selector);
-        if (!el) return { ok: false, error: 'Element not found. Call get_page_context to refresh.' };
+        if (!el) {
+          if (isCaptchaElement(null, args)) {
+            return {
+              ok: false,
+              humanRequired: true,
+              reason: 'CAPTCHA or anti-bot target blocked. Complete verification manually.',
+            };
+          }
+          return { ok: false, error: 'Element not found. Call get_page_context to refresh.' };
+        }
+        if (isCaptchaElement(el, args)) {
+          return {
+            ok: false,
+            humanRequired: true,
+            reason: 'CAPTCHA or anti-bot element detected. Complete verification manually.',
+          };
+        }
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         await sleep(120);
         showHighlight(el, 'Click ' + (args.agentId || 'target'));
@@ -321,6 +420,13 @@
       case 'type_text': {
         const el = findEl(args.agentId);
         if (!el) return { ok: false, error: 'Input element not found.' };
+        if (isCaptchaElement(el, args)) {
+          return {
+            ok: false,
+            humanRequired: true,
+            reason: 'CAPTCHA input detected. Complete verification manually.',
+          };
+        }
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         await sleep(90);
         showHighlight(el, 'Type');
@@ -347,6 +453,13 @@
       case 'select_option': {
         const el = findEl(args.agentId);
         if (!el || el.tagName !== 'SELECT') return { ok: false, error: 'Select element not found.' };
+        if (isCaptchaElement(el, args)) {
+          return {
+            ok: false,
+            humanRequired: true,
+            reason: 'CAPTCHA verification control detected. Complete verification manually.',
+          };
+        }
         const targetVal = String(args.value || '').toLowerCase();
         const match = Array.from(el.options).find(
           (o) => o.value.toLowerCase() === targetVal || o.text.trim().toLowerCase() === targetVal

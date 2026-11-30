@@ -55,9 +55,20 @@
       <main id="chat-log" class="chat-log">
         <div class="empty-state">
           <p class="empty-title">Autonomous Tab Agent</p>
-          <p class="empty-sub">Ask BrowserPilot to inspect, summarize, fill forms, click elements, or extract structured data from your active Chrome tab.</p>
+          <p class="empty-sub">Ask BrowserPilot to inspect, summarize, fill forms, click elements, or extract structured data from your active browser tab.</p>
         </div>
       </main>
+
+      <section id="hitl-banner" class="hitl-banner hidden" role="alert">
+        <div class="hitl-text">
+          <strong>Human Verification Required</strong>
+          <span id="hitl-reason">Complete the verification in the browser tab, then click Resume.</span>
+        </div>
+        <div class="hitl-actions">
+          <button id="hitl-resume-btn" class="btn-primary" type="button">Resume</button>
+          <button id="hitl-cancel-btn" class="btn-ghost" type="button">Cancel</button>
+        </div>
+      </section>
 
       <form id="composer" class="composer">
         <textarea id="prompt-input" rows="2" placeholder="Instruct the agent on this tab..."></textarea>

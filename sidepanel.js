@@ -40,7 +40,7 @@ const TOOLS = [
   },
 ];
 
-const SYSTEM_PROMPT = 'You are BrowserPilot, an autonomous Chrome Side Panel browser agent. Always call get_page_context first to inspect the active tab before clicking or typing. Execute actions autonomously and verify state changes before replying.';
+const SYSTEM_PROMPT = 'You are BrowserPilot, an autonomous browser agent. Always call get_page_context first to inspect the active tab before clicking or typing. Never attempt to solve, click, or bypass CAPTCHAs or human verification gates; if humanVerificationRequired or humanRequired is returned, wait for the user to complete verification and re-inspect the page. Execute actions autonomously and verify state changes before replying.';
 
 const els = {
   providerSelect: document.getElementById('provider-select'),
@@ -55,6 +55,10 @@ const els = {
   providerSummary: document.getElementById('provider-summary'),
   activeTabTitle: document.getElementById('active-tab-title'),
   chatLog: document.getElementById('chat-log'),
+  hitlBanner: document.getElementById('hitl-banner'),
+  hitlReason: document.getElementById('hitl-reason'),
+  hitlResumeBtn: document.getElementById('hitl-resume-btn'),
+  hitlCancelBtn: document.getElementById('hitl-cancel-btn'),
   composer: document.getElementById('composer'),
   promptInput: document.getElementById('prompt-input'),
   sendBtn: document.getElementById('send-btn'),
@@ -187,10 +191,88 @@ ext.runtime?.onMessage?.addListener((msg) => {
   }
 });
 
+function waitForHumanVerification(reason, view, stepLines, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+
+    els.hitlReason.textContent =
+      reason + ' Complete it directly in the browser tab, then click Resume.';
+    els.hitlBanner.classList.remove('hidden');
+    els.stepStatus.textContent = 'Paused — human verification';
+    view.bodyEl.textContent = 'Paused: ' + reason;
+    stepLines.push('|| paused for human verification');
+    view.stepsEl.textContent = stepLines.join('\n');
+    setTabOperating(true, 'Paused — complete verification in tab');
+
+    const cleanup = () => {
+      els.hitlBanner.classList.add('hidden');
+      els.hitlResumeBtn.removeEventListener('click', onResume);
+      els.hitlCancelBtn.removeEventListener('click', onCancel);
+      signal.removeEventListener('abort', onAbort);
+    };
+
+    const onResume = () => {
+      cleanup();
+      els.stepStatus.textContent = 'Running autonomously...';
+      setTabOperating(true, 'Resuming...');
+      stepLines.push('|> resumed after human verification');
+      view.stepsEl.textContent = stepLines.join('\n');
+      resolve();
+    };
+
+    const onCancel = () => {
+      cleanup();
+      if (abortController) abortController.abort();
+      reject(new DOMException('Cancelled during human verification', 'AbortError'));
+    };
+
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+
+    els.hitlResumeBtn.addEventListener('click', onResume);
+    els.hitlCancelBtn.addEventListener('click', onCancel);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function executeToolWithHITL(toolName, args, view, stepLines, signal) {
+  stepLines.push('-> ' + toolName + ' ' + JSON.stringify(args || {}));
+  view.stepsEl.textContent = stepLines.join('\n');
+
+  let result = await execTabTool(toolName, args || {});
+
+  while (result?.humanRequired || result?.humanVerificationRequired) {
+    const reason =
+      result.reason ||
+      result.humanVerificationReason ||
+      'CAPTCHA or human verification detected.';
+    await waitForHumanVerification(reason, view, stepLines, signal);
+
+    if (toolName === 'get_page_context') {
+      result = await execTabTool('get_page_context', args || {});
+    } else {
+      return {
+        ok: false,
+        resumedAfterHumanVerification: true,
+        message:
+          'User completed manual verification. Call get_page_context to inspect the updated page before continuing.',
+      };
+    }
+  }
+
+  return result;
+}
+
 async function runAgent(promptText) {
   abortController = new AbortController();
   els.sendBtn.classList.add('hidden');
   els.stopBtn.classList.remove('hidden');
+  els.hitlBanner.classList.add('hidden');
   els.stepStatus.textContent = 'Running autonomously...';
   setTabOperating(true, 'Inspecting tab...');
 
@@ -227,9 +309,7 @@ async function runAgent(promptText) {
         const fnResps = [];
         for (const p of calls) {
           const fc = p.functionCall;
-          stepLines.push('-> ' + fc.name + ' ' + JSON.stringify(fc.args || {}));
-          view.stepsEl.textContent = stepLines.join('\n');
-          const result = await execTabTool(fc.name, fc.args || {});
+          const result = await executeToolWithHITL(fc.name, fc.args || {}, view, stepLines, abortController.signal);
           fnResps.push({ functionResponse: { name: fc.name, response: { result } } });
         }
         contents.push({ role: 'user', parts: fnResps });
@@ -264,9 +344,7 @@ async function runAgent(promptText) {
         messages.push({ role: 'assistant', content: blocks });
         const results = [];
         for (const u of uses) {
-          stepLines.push('-> ' + u.name + ' ' + JSON.stringify(u.input || {}));
-          view.stepsEl.textContent = stepLines.join('\n');
-          const result = await execTabTool(u.name, u.input || {});
+          const result = await executeToolWithHITL(u.name, u.input || {}, view, stepLines, abortController.signal);
           results.push({ type: 'tool_result', tool_use_id: u.id, content: JSON.stringify(result) });
         }
         messages.push({ role: 'user', content: results });
@@ -299,17 +377,20 @@ async function runAgent(promptText) {
         messages.push(msg);
         for (const tc of tcs) {
           const args = JSON.parse(tc.function.arguments || '{}');
-          stepLines.push('-> ' + tc.function.name + ' ' + JSON.stringify(args));
-          view.stepsEl.textContent = stepLines.join('\n');
-          const result = await execTabTool(tc.function.name, args);
+          const result = await executeToolWithHITL(tc.function.name, args, view, stepLines, abortController.signal);
           messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result) });
         }
       }
     }
   } catch (err) {
-    view.bodyEl.textContent = 'Error: ' + (err.message || 'Request failed');
+    if (err?.name === 'AbortError') {
+      view.bodyEl.textContent = 'Stopped by user.';
+    } else {
+      view.bodyEl.textContent = 'Error: ' + (err.message || 'Request failed');
+    }
   } finally {
     setTabOperating(false, '');
+    els.hitlBanner.classList.add('hidden');
     els.sendBtn.classList.remove('hidden');
     els.stopBtn.classList.add('hidden');
     els.stepStatus.textContent = 'Autonomous mode';

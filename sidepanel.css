@@ -113,6 +113,18 @@ body {
 }
 
 .composer-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hitl-banner {
+  padding: 10px 14px;
+  background: rgba(245, 158, 11, 0.14);
+  border-top: 1px solid rgba(245, 158, 11, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hitl-text { display: flex; flex-direction: column; gap: 3px; font-size: 12px; line-height: 1.4; }
+.hitl-text strong { color: var(--text); }
+.hitl-text span { color: var(--muted); }
+.hitl-actions { display: flex; gap: 8px; }
 button { cursor: pointer; border-radius: 6px; font-size: 12px; font-weight: 600; padding: 6px 12px; border: 1px solid transparent; }
 .btn-primary { background: var(--accent); color: #fff; }
 .btn-danger { background: var(--danger); color: #fff; }

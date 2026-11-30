@@ -18,8 +18,9 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or exte
 - **Model-Agnostic Runtime:** Works with Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, LM Studio, or any custom OpenAI-compatible chat completions endpoint.
 - **DOM Context Indexing:** Captures the page URL, title, scroll position, visible text preview (up to 4,500 chars), and up to 120 visible interactive elements tagged with `data-browserpilot-id` (`e1`–`e120`).
 - **In-Page Operating Overlay:** Displays a blue viewport border, virtual cursor, element highlights, and a bottom HUD with an immediate **Stop** button to abort execution at any time.
+- **Human-in-the-Loop CAPTCHA Handling:** Automatically detects visible CAPTCHA/human-verification gates (or attempts to interact with CAPTCHA controls), pauses the agent without trying to solve or bypass them, and lets you complete the check manually before clicking **Resume**.
 - **Framework-Friendly Interactions:** Uses native property setters (`setNativeValue`) and dispatches `input`, `change`, and keyboard events so modern web apps (e.g., React/Vue) register updates.
-- **Local-First Settings:** Provider configuration and API keys are stored strictly locally in `chrome.storage.local` (`browserpilotConfig`).
+- **Local-First Settings:** Provider configuration and API keys are stored strictly locally in `storage.local` (`browserpilotConfig`).
 - **Adaptive Theme:** Automatically switches between light and dark mode based on system `prefers-color-scheme`.
 
 ---
@@ -90,9 +91,17 @@ Local servers must allow requests from browser extension origins (`chrome-extens
 
 ## How It Works
 
-1. **Side Panel Runtime (`sidepanel.js`):** Sends your prompt, system instructions, and tool declarations to the configured LLM inside an `AbortController`-managed loop.
-2. **Background Service Worker (`background.js`):** Handles `navigate_tab` directly via `chrome.tabs.update`, ensures `content.js` is injected into the active tab, and forwards DOM actions.
-3. **Content Script (`content.js`):** Indexes visible elements, executes DOM actions, renders the operating overlay (`data-browserpilot-ignore="true"`), and sends `BROWSERPILOT_USER_ABORT` if you click **Stop** in the page HUD.
+1. **Panel Runtime (`sidepanel.js`):** Sends your prompt, system instructions, and tool declarations to the configured LLM inside an `AbortController`-managed loop, pausing for human confirmation via **Resume / Cancel** whenever verification is required.
+2. **Background Script (`background.js`):** Handles `navigate_tab` directly via `ext.tabs.update`, ensures `content.js` is injected into the active tab, and forwards DOM actions.
+3. **Content Script (`content.js`):** Indexes visible elements (excluding CAPTCHA widgets), detects visible verification gates (`humanVerificationRequired`) and blocks CAPTCHA-targeted actions (`humanRequired`), executes DOM actions, renders the operating overlay (`data-browserpilot-ignore="true"`), and sends `BROWSERPILOT_USER_ABORT` if you click **Stop** in the page HUD.
+
+### Human-in-the-Loop Verification (CAPTCHAs)
+
+BrowserPilot **does not solve or bypass CAPTCHAs**. Instead, when it encounters a visible verification widget (such as reCAPTCHA, hCaptcha, Cloudflare Turnstile, or a browser verification challenge) or an action targeting a CAPTCHA control:
+
+1. Execution pauses automatically and displays a **Human Verification Required** banner in the extension panel.
+2. Complete the verification directly inside the active browser tab (the operating border uses `pointer-events: none` so your clicks pass through normally).
+3. Click **Resume** in the banner to re-inspect the unlocked page and continue the task, or **Cancel** to stop the run.
 
 ### Agent Tools
 
