@@ -1,0 +1,117 @@
+# BrowserPilot — Autonomous Browser Agent (Chrome Extension, Manifest V3)
+
+**BrowserPilot** is a model-agnostic autonomous browser agent built into the Google Chrome Side Panel. It inspects the active tab's DOM and performs multi-step web actions—clicking, typing, selecting options, scrolling, navigating, and extracting structured data—through a tool-calling loop powered by your choice of cloud or local LLM.
+
+Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or build step required).
+
+---
+
+## Features
+
+- **Side Panel Chat & Step Trace:** Run prompts against the active tab while watching each tool call execute live in the chat log.
+- **Model-Agnostic Runtime:** Works with Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, LM Studio, or any custom OpenAI-compatible chat completions endpoint.
+- **DOM Context Indexing:** Captures the page URL, title, scroll position, visible text preview (up to 4,500 chars), and up to 120 visible interactive elements tagged with `data-browserpilot-id` (`e1`–`e120`).
+- **In-Page Operating Overlay:** Displays a blue viewport border, virtual cursor, element highlights, and a bottom HUD with an immediate **Stop** button to abort execution at any time.
+- **Framework-Friendly Interactions:** Uses native property setters (`setNativeValue`) and dispatches `input`, `change`, and keyboard events so modern web apps (e.g., React/Vue) register updates.
+- **Local-First Settings:** Provider configuration and API keys are stored strictly locally in `chrome.storage.local` (`browserpilotConfig`).
+- **Adaptive Theme:** Automatically switches between light and dark mode based on system `prefers-color-scheme`.
+
+---
+
+## Supported Providers & Defaults
+
+| Provider | Default Model ID | Endpoint / Notes |
+| --- | --- | --- |
+| **Google Gemini** | `gemini-2.5-flash` | `generativelanguage.googleapis.com` (`v1beta` `generateContent`) |
+| **OpenAI** | `gpt-4.1` | `https://api.openai.com/v1/chat/completions` |
+| **Anthropic Claude** | `claude-sonnet-4-20250514` | `https://api.anthropic.com/v1/messages` (direct browser access enabled) |
+| **OpenRouter** | `anthropic/claude-sonnet-4` | `https://openrouter.ai/api/v1/chat/completions` |
+| **Ollama (Local)** | `qwen2.5:14b` | `http://localhost:11434/v1/chat/completions` |
+| **LM Studio (Local)** | `local-model` | `http://localhost:1234/v1/chat/completions` |
+| **Custom OpenAI-Compatible** | `custom-model` | Configurable URL (defaults to `http://localhost:8000/v1/chat/completions`) |
+
+---
+
+## Install in Google Chrome
+
+1. Clone or unzip this repository to a permanent directory on your machine.
+2. Open `chrome://extensions` in Google Chrome and enable **Developer mode** (top-right toggle).
+3. Click **Load unpacked** and select this repository folder.
+4. Click the **BrowserPilot** toolbar icon to open the Side Panel alongside any webpage.
+
+---
+
+## Configuration & Local Models
+
+1. Click **Settings** in the BrowserPilot Side Panel header.
+2. Choose a **Provider**, customize the **Model ID** (and **Endpoint URL** if using a local/custom provider), and paste your **API Key** if required.
+3. Click **Save Settings**.
+
+### Using Local Models (Ollama / LM Studio)
+
+Local servers must allow requests from Chrome extension origins (`chrome-extension://*`):
+
+- **Ollama:** Start Ollama with:
+  ```bash
+  OLLAMA_ORIGINS="chrome-extension://*" ollama serve
+  ```
+  *(or `OLLAMA_ORIGINS=*` for broader local access).*
+- **LM Studio:** Enable **CORS** in the **Local Server** settings tab and start the server on port `1234`.
+
+---
+
+## How It Works
+
+1. **Side Panel Runtime (`sidepanel.js`):** Sends your prompt, system instructions, and tool declarations to the configured LLM inside an `AbortController`-managed loop.
+2. **Background Service Worker (`background.js`):** Handles `navigate_tab` directly via `chrome.tabs.update`, ensures `content.js` is injected into the active tab, and forwards DOM actions.
+3. **Content Script (`content.js`):** Indexes visible elements, executes DOM actions, renders the operating overlay (`data-browserpilot-ignore="true"`), and sends `BROWSERPILOT_USER_ABORT` if you click **Stop** in the page HUD.
+
+### Agent Tools
+
+| Tool | Description |
+| --- | --- |
+| `get_page_context` | Inspects the active tab URL, title, scroll metrics, visible text, and indexed interactive elements (`e1`–`e120`). |
+| `click_element` | Scrolls to, highlights, and clicks an element by `agentId` or CSS `selector`. |
+| `type_text` | Focuses an input, textarea, or `contenteditable` element by `agentId`, sets its value, and optionally submits with Enter (`pressEnter`). |
+| `select_option` | Selects an option inside a `<select>` element by matching option value or text. |
+| `scroll_page` | Scrolls `up`, `down`, `top`, `bottom`, or directly to a target `agentId`. |
+| `navigate_tab` | Navigates the active browser tab to a specified URL. |
+| `extract_data` | Extracts tag names and text from elements matching a CSS `selector` (up to 25 items by default). |
+
+---
+
+## Repository Structure
+
+```text
+.
+├── manifest.json   # Manifest V3 permissions, side panel, background worker, and content script config
+├── background.js   # Service worker routing tool calls, tab navigation, and script injection
+├── sidepanel.html  # Side Panel UI layout (header, tab banner, settings, chat log, composer)
+├── sidepanel.css   # Light/dark Side Panel styling
+├── sidepanel.js    # Autonomous agent loop, provider adapters, and tool schemas
+├── content.js      # Injected DOM indexer, action executor, and operating overlay
+├── AGENTS.md       # Shared repository guide for AI coding agents
+└── README.md       # Project documentation
+```
+
+---
+
+## Permissions, Privacy & Limitations
+
+- **Permissions (`manifest.json`):**
+  - `sidePanel` — renders the BrowserPilot UI in Chrome's Side Panel.
+  - `activeTab`, `tabs`, `scripting` — reads the active tab title/URL, navigates tabs, and ensures `content.js` is available on the active page.
+  - `storage` — persists your provider/model settings and API key locally in `chrome.storage.local`.
+  - Host permissions (`https://*/*`, `http://localhost/*`, `http://127.0.0.1/*`) — allows direct API calls from the Side Panel to cloud and local LLM endpoints.
+- **Privacy:** No backend proxy is used. Prompts, page context extracted during a run, and API keys are sent directly from your browser to the LLM provider you configure.
+- **Restricted Pages:** Chrome blocks extensions from scripting internal browser pages (such as `chrome://*`, `edge://*`, or the Chrome Web Store).
+
+---
+
+## Development & Debugging
+
+- **Apply changes:** Click **Reload** on the extension card in `chrome://extensions`, and refresh any already-open webpage tabs so the updated `content.js` loads.
+- **Inspect logs:**
+  - **Side Panel (UI & LLM network requests):** Right-click inside the Side Panel → **Inspect**.
+  - **Background Service Worker:** Click **service worker** on the extension card in `chrome://extensions`.
+  - **Content Script (DOM actions):** Open DevTools on the active webpage tab.

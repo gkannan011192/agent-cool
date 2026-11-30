@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BrowserPilot Side Panel</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="header-left">
+          <span class="brand">BrowserPilot</span>
+          <span class="sep">·</span>
+          <span id="provider-summary" class="muted">Gemini</span>
+        </div>
+        <div class="header-actions">
+          <button id="toggle-settings" class="btn-ghost" type="button">Settings</button>
+          <button id="clear-chat" class="btn-ghost" type="button">Clear</button>
+        </div>
+      </header>
+
+      <div id="tab-bar" class="tab-banner">
+        <span id="active-tab-title" class="tab-title">Reading active tab...</span>
+      </div>
+
+      <section id="settings-panel" class="settings hidden">
+        <label class="field">
+          <span>Provider</span>
+          <select id="provider-select">
+            <option value="gemini">Google Gemini</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic Claude</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="lmstudio">LM Studio (Local)</option>
+            <option value="custom">Custom OpenAI-Compatible</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Model ID</span>
+          <input id="model-input" type="text" value="gemini-2.5-flash" />
+        </label>
+        <label id="baseurl-field" class="field hidden">
+          <span>Endpoint URL</span>
+          <input id="baseurl-input" type="text" placeholder="http://localhost:11434/v1/chat/completions" />
+        </label>
+        <label id="key-field" class="field">
+          <span>API Key (stored locally in extension)</span>
+          <input id="apikey-input" type="password" placeholder="Paste provider API key" />
+        </label>
+        <button id="save-settings" class="btn-primary" type="button">Save Settings</button>
+      </section>
+
+      <main id="chat-log" class="chat-log">
+        <div class="empty-state">
+          <p class="empty-title">Autonomous Tab Agent</p>
+          <p class="empty-sub">Ask BrowserPilot to inspect, summarize, fill forms, click elements, or extract structured data from your active Chrome tab.</p>
+        </div>
+      </main>
+
+      <form id="composer" class="composer">
+        <textarea id="prompt-input" rows="2" placeholder="Instruct the agent on this tab..."></textarea>
+        <div class="composer-row">
+          <span id="step-status" class="muted">Autonomous mode</span>
+          <button id="stop-btn" class="btn-danger hidden" type="button">Stop</button>
+          <button id="send-btn" class="btn-primary" type="submit">Run</button>
+        </div>
+      </form>
+    </div>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
