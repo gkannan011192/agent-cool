@@ -115,3 +115,9 @@ Local servers must allow requests from Chrome extension origins (`chrome-extensi
   - **Side Panel (UI & LLM network requests):** Right-click inside the Side Panel → **Inspect**.
   - **Background Service Worker:** Click **service worker** on the extension card in `chrome://extensions`.
   - **Content Script (DOM actions):** Open DevTools on the active webpage tab.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE) — free for anyone to use, modify, and distribute.
