@@ -6,6 +6,12 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or buil
 
 ---
 
+## Demo
+
+![BrowserPilot Demo](assets/demo.gif)
+
+---
+
 ## Features
 
 - **Side Panel Chat & Step Trace:** Run prompts against the active tab while watching each tool call execute live in the chat log.
@@ -91,6 +97,8 @@ Local servers must allow requests from Chrome extension origins (`chrome-extensi
 ├── sidepanel.js    # Autonomous agent loop, provider adapters, and tool schemas
 ├── content.js      # Injected DOM indexer, action executor, and operating overlay
 ├── AGENTS.md       # Shared repository guide for AI coding agents
+├── assets/
+│   └── demo.gif    # Demo recording embedded in README
 └── README.md       # Project documentation
 ```
 

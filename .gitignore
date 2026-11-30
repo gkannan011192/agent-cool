@@ -2,6 +2,7 @@
 .env
 .env.*
 *.log
+*.mov
 *.zip
 .vscode/
 .idea/
