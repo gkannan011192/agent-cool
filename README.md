@@ -22,7 +22,7 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or buil
 
 | Provider | Default Model ID | Endpoint / Notes |
 | --- | --- | --- |
-| **Google Gemini** | `gemini-3.8-flash` | `generativelanguage.googleapis.com` (`v1beta` `generateContent`) |
+| **Google Gemini** | `gemini-4-hydrogen` | `generativelanguage.googleapis.com` (`v1beta` `generateContent`) |
 | **OpenAI** | `gpt-4.1` | `https://api.openai.com/v1/chat/completions` |
 | **Anthropic Claude** | `claude-sonnet-4-20250514` | `https://api.anthropic.com/v1/messages` (direct browser access enabled) |
 | **OpenRouter** | `anthropic/claude-sonnet-4` | `https://openrouter.ai/api/v1/chat/completions` |

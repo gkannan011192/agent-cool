@@ -62,10 +62,10 @@ const els = {
 };
 
 let abortController = null;
-const config = { provider: 'gemini', model: 'gemini-3.8-flash', baseUrl: '', apiKey: '' };
+const config = { provider: 'gemini', model: 'gemini-4-hydrogen', baseUrl: '', apiKey: '' };
 
 const DEFAULTS = {
-  gemini: { model: 'gemini-3.8-flash', baseUrl: '', needsUrl: false, needsKey: true },
+  gemini: { model: 'gemini-4-hydrogen', baseUrl: '', needsUrl: false, needsKey: true },
   openai: { model: 'gpt-4.1', baseUrl: 'https://api.openai.com/v1/chat/completions', needsUrl: false, needsKey: true },
   anthropic: { model: 'claude-sonnet-4-20250514', baseUrl: 'https://api.anthropic.com/v1/messages', needsUrl: false, needsKey: true },
   openrouter: { model: 'anthropic/claude-sonnet-4', baseUrl: 'https://openrouter.ai/api/v1/chat/completions', needsUrl: false, needsKey: true },
