@@ -1,8 +1,8 @@
-# BrowserPilot — Autonomous Browser Agent (Chrome Extension, Manifest V3)
+# BrowserPilot — Autonomous Browser Agent (Cross-Browser WebExtension, Manifest V3)
 
-**BrowserPilot** is a model-agnostic autonomous browser agent built into the Google Chrome Side Panel. It inspects the active tab's DOM and performs multi-step web actions—clicking, typing, selecting options, scrolling, navigating, and extracting structured data—through a tool-calling loop powered by your choice of cloud or local LLM.
+**BrowserPilot** is a model-agnostic autonomous browser agent built into your browser's sidebar (or companion popup window where sidebars aren't supported). It inspects the active tab's DOM and performs multi-step web actions—clicking, typing, selecting options, scrolling, navigating, and extracting structured data—through a tool-calling loop powered by your choice of cloud or local LLM.
 
-Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or build step required).
+Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or external runtime dependencies). Works on **Chrome, Edge, Brave, Arc, Opera, Vivaldi, Firefox, and Safari**.
 
 ---
 
@@ -38,28 +38,50 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or buil
 
 ---
 
-## Install in Google Chrome
+## Install & Build Across Browsers
 
+### Chrome, Edge, Brave, Arc, Vivaldi, Opera (Direct Load — No Build Required)
 1. Clone or unzip this repository to a permanent directory on your machine.
-2. Open `chrome://extensions` in Google Chrome and enable **Developer mode** (top-right toggle).
-3. Click **Load unpacked** and select this repository folder.
+2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`) and enable **Developer mode**.
+3. Click **Load unpacked** and select this repository folder (or `dist/chrome/`).
 4. Click the **BrowserPilot** toolbar icon to open the Side Panel alongside any webpage.
+
+### Build Per-Browser Bundles (Chrome, Firefox, Safari)
+Generate target-specific extension bundles (`dist/chrome/`, `dist/firefox/`, `dist/safari/`) with Node.js (zero npm dependencies):
+```bash
+node scripts/build.mjs
+```
+
+### Firefox (109+)
+1. Run `node scripts/build.mjs`.
+2. Open `about:debugging#/runtime/this-firefox` in Firefox.
+3. Click **Load Temporary Add-on...** and select `dist/firefox/manifest.json`.
+4. Click the **BrowserPilot** toolbar icon (or open via View → Sidebar → BrowserPilot).
+
+### Safari (macOS)
+1. Run `node scripts/build.mjs`.
+2. Convert the extension bundle with Xcode's converter:
+   ```bash
+   xcrun safari-web-extension-converter dist/safari
+   ```
+3. Build and run the generated Xcode project, then enable **BrowserPilot** in **Safari → Settings → Extensions**.
+4. Clicking the toolbar icon opens BrowserPilot in a companion window targeting your active browser tab.
 
 ---
 
 ## Configuration & Local Models
 
-1. Click **Settings** in the BrowserPilot Side Panel header.
+1. Click **Settings** in the BrowserPilot header.
 2. Choose a **Provider**, customize the **Model ID** (and **Endpoint URL** if using a local/custom provider), and paste your **API Key** if required.
 3. Click **Save Settings**.
 
 ### Using Local Models (Ollama / LM Studio)
 
-Local servers must allow requests from Chrome extension origins (`chrome-extension://*`):
+Local servers must allow requests from browser extension origins (`chrome-extension://*`, `moz-extension://*`, `safari-web-extension://*`):
 
 - **Ollama:** Start Ollama with:
   ```bash
-  OLLAMA_ORIGINS="chrome-extension://*" ollama serve
+  OLLAMA_ORIGINS="chrome-extension://*,moz-extension://*,safari-web-extension://*" ollama serve
   ```
   *(or `OLLAMA_ORIGINS=*` for broader local access).*
 - **LM Studio:** Enable **CORS** in the **Local Server** settings tab and start the server on port `1234`.
@@ -96,10 +118,12 @@ Local servers must allow requests from Chrome extension origins (`chrome-extensi
 ├── sidepanel.css   # Light/dark Side Panel styling
 ├── sidepanel.js    # Autonomous agent loop, provider adapters, and tool schemas
 ├── content.js      # Injected DOM indexer, action executor, and operating overlay
-├── AGENTS.md       # Shared repository guide for AI coding agents
+├── AGENTS.md              # Shared repository guide for AI coding agents
 ├── assets/
 │   └── browserpilot-demo.gif  # Demo recording embedded in README
-└── README.md       # Project documentation
+├── scripts/
+│   └── build.mjs          # Zero-dependency builder for Chrome, Firefox, and Safari bundles
+└── README.md              # Project documentation
 ```
 
 ---
@@ -107,12 +131,12 @@ Local servers must allow requests from Chrome extension origins (`chrome-extensi
 ## Permissions, Privacy & Limitations
 
 - **Permissions (`manifest.json`):**
-  - `sidePanel` — renders the BrowserPilot UI in Chrome's Side Panel.
+  - `sidePanel` *(Chrome/Chromium only; omitted in Firefox/Safari builds)* — renders BrowserPilot in the Chrome Side Panel.
   - `activeTab`, `tabs`, `scripting` — reads the active tab title/URL, navigates tabs, and ensures `content.js` is available on the active page.
-  - `storage` — persists your provider/model settings and API key locally in `chrome.storage.local`.
-  - Host permissions (`https://*/*`, `http://localhost/*`, `http://127.0.0.1/*`) — allows direct API calls from the Side Panel to cloud and local LLM endpoints.
+  - `storage` — persists your provider/model settings and API key locally in `storage.local`.
+  - Host permissions (`https://*/*`, `http://localhost/*`, `http://127.0.0.1/*`) — allows direct API calls from the extension UI to cloud and local LLM endpoints.
 - **Privacy:** No backend proxy is used. Prompts, page context extracted during a run, and API keys are sent directly from your browser to the LLM provider you configure.
-- **Restricted Pages:** Chrome blocks extensions from scripting internal browser pages (such as `chrome://*`, `edge://*`, or the Chrome Web Store).
+- **Restricted Pages:** Browsers block extensions from scripting internal browser pages (such as `chrome://*`, `edge://*`, `about:*`, or extension stores).
 
 ---
 

@@ -3,6 +3,8 @@
   if (window.__browserpilotLoaded) return;
   window.__browserpilotLoaded = true;
 
+  const ext = globalThis.browser ?? globalThis.chrome;
+
   const INTERACTIVE_SELECTOR = [
     'a[href]',
     'button',
@@ -97,7 +99,7 @@
         cursor: 'pointer',
       });
       stopBtn.addEventListener('click', () => {
-        chrome.runtime.sendMessage({ type: 'BROWSERPILOT_USER_ABORT' });
+        Promise.resolve(ext.runtime.sendMessage({ type: 'BROWSERPILOT_USER_ABORT' })).catch(() => {});
         setOperatingOverlay(false, '');
       });
 
@@ -395,7 +397,7 @@
     }
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'BROWSERPILOT_PING') {
       sendResponse({ ok: true });
       return;
@@ -407,7 +409,9 @@
     }
     if (msg?.type === 'BROWSERPILOT_DOM_ACTION') {
       setOperatingOverlay(true, msg.toolName);
-      executeAction(msg.toolName, msg.args || {}).then(sendResponse);
+      executeAction(msg.toolName, msg.args || {})
+        .then(sendResponse)
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'DOM action failed.' }));
       return true;
     }
   });

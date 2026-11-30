@@ -1,5 +1,7 @@
 // BrowserPilot Side Panel Autonomous Agent Runtime
 
+const ext = globalThis.browser ?? globalThis.chrome;
+
 const TOOLS = [
   {
     name: 'get_page_context',
@@ -76,25 +78,34 @@ const DEFAULTS = {
 
 async function refreshTabBanner() {
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const isExtPage = (tab) => /^(chrome|moz|safari-web)-extension:\/\//.test(tab?.url || '');
+    const focused = await ext.tabs.query({ active: true, lastFocusedWindow: true });
+    let tab = focused.find((t) => !isExtPage(t));
+    if (!tab) {
+      const normal = await ext.tabs.query({ active: true, windowType: 'normal' });
+      tab = normal.find((t) => !isExtPage(t)) || normal[0] || focused[0];
+    }
     if (tab) els.activeTabTitle.textContent = (tab.title || 'Tab') + ' — ' + (tab.url || '');
   } catch {}
 }
 
-chrome.tabs?.onActivated?.addListener(refreshTabBanner);
-chrome.tabs?.onUpdated?.addListener(refreshTabBanner);
+ext.tabs?.onActivated?.addListener(refreshTabBanner);
+ext.tabs?.onUpdated?.addListener(refreshTabBanner);
 refreshTabBanner();
 
-chrome.storage?.local?.get(['browserpilotConfig'], (res) => {
-  if (res?.browserpilotConfig) {
-    Object.assign(config, res.browserpilotConfig);
-    if (config.provider === 'gemini' && config.model === 'gemini-2.5-flash') {
-      config.model = DEFAULTS.gemini.model;
-      chrome.storage?.local?.set({ browserpilotConfig: config });
+(async () => {
+  try {
+    const res = await ext.storage?.local?.get(['browserpilotConfig']);
+    if (res?.browserpilotConfig) {
+      Object.assign(config, res.browserpilotConfig);
+      if (config.provider === 'gemini' && config.model === 'gemini-2.5-flash') {
+        config.model = DEFAULTS.gemini.model;
+        await ext.storage?.local?.set({ browserpilotConfig: config });
+      }
     }
-  }
+  } catch {}
   syncSettingsUI();
-});
+})();
 
 function syncSettingsUI() {
   els.providerSelect.value = config.provider;
@@ -125,7 +136,7 @@ els.saveSettings.addEventListener('click', () => {
   config.model = els.modelInput.value.trim();
   config.baseUrl = els.baseUrlInput.value.trim();
   config.apiKey = els.apiKeyInput.value.trim();
-  chrome.storage?.local?.set({ browserpilotConfig: config });
+  Promise.resolve(ext.storage?.local?.set({ browserpilotConfig: config })).catch(() => {});
   els.settingsPanel.classList.add('hidden');
   syncSettingsUI();
 });
@@ -134,10 +145,12 @@ els.clearChat.addEventListener('click', () => {
   els.chatLog.innerHTML = '';
 });
 
-function execTabTool(toolName, args) {
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: 'BROWSERPILOT_EXEC_TOOL', toolName, args }, resolve);
-  });
+async function execTabTool(toolName, args) {
+  try {
+    return await ext.runtime.sendMessage({ type: 'BROWSERPILOT_EXEC_TOOL', toolName, args });
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Extension messaging failed.' };
+  }
 }
 
 function appendMsg(role, text) {
@@ -157,14 +170,18 @@ function appendMsg(role, text) {
 }
 
 function setTabOperating(active, actionText) {
-  chrome.runtime?.sendMessage?.({
-    type: 'BROWSERPILOT_SET_OPERATING',
-    active,
-    actionText: actionText || '',
-  });
+  try {
+    Promise.resolve(
+      ext.runtime?.sendMessage?.({
+        type: 'BROWSERPILOT_SET_OPERATING',
+        active,
+        actionText: actionText || '',
+      })
+    ).catch(() => {});
+  } catch {}
 }
 
-chrome.runtime?.onMessage?.addListener((msg) => {
+ext.runtime?.onMessage?.addListener((msg) => {
   if (msg?.type === 'BROWSERPILOT_USER_ABORT' && abortController) {
     abortController.abort();
   }
