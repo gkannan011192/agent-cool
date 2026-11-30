@@ -8,7 +8,7 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or buil
 
 ## Demo
 
-![BrowserPilot Demo](assets/demo.gif)
+![BrowserPilot Demo](assets/browserpilot-demo.gif)
 
 ---
 
@@ -98,7 +98,7 @@ Local servers must allow requests from Chrome extension origins (`chrome-extensi
 ├── content.js      # Injected DOM indexer, action executor, and operating overlay
 ├── AGENTS.md       # Shared repository guide for AI coding agents
 ├── assets/
-│   └── demo.gif    # Demo recording embedded in README
+│   └── browserpilot-demo.gif  # Demo recording embedded in README
 └── README.md       # Project documentation
 ```
 
