@@ -10,9 +10,13 @@
 //   3. Live cross-origin host:port navigation HITL confirmation & denial
 //   4. Live in-page HUD Stop button abort & overlay cleanup
 //   5. Live visible CAPTCHA fixture HITL pause guardrail (never clicks/solves)
+//   6. Live multi-tab workflow (list_tabs -> open_tab -> get_page_context/extract_data ->
+//      switch_tab -> close_tab(owned) succeeds -> close_tab(root) rejected)
+//   7. Live switch_tab HITL confirmation banner on user-opened non-allowed tab & Deny blocks it
+//   8. Live panel-close mid-run clears overlays on ALL pinned tabs (BROWSERPILOT_PIN_TABS)
 //
 // Usage:
-//   node .agents/skills/local-testing/scripts/live-browser-test.mjs [--headed]
+//   node .agents/skills/local-testing/scripts/live-browser-test.mjs [--headed] [--screenshots]
 //   BROWSER_BIN="/path/to/chrome" node .agents/skills/local-testing/scripts/live-browser-test.mjs
 
 import assert from 'node:assert/strict';
@@ -28,6 +32,8 @@ const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '../../../..');
 const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
 const HEADED = process.argv.includes('--headed');
+const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
+const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
 // ---------------------------------------------------------------------------
 // 1. Minimal zero-dependency CDP client over Node's built-in WebSocket
@@ -155,6 +161,9 @@ function startFixtureServer() {
     lastExtractResult: null,
     llmRequests: [],
     slowToolDelayMs: 0,
+    multitab: {},
+    holdBeforeSwitch: null,
+    releaseBeforeSwitch: null,
   };
 
   const HOME_HTML = `<!doctype html>
@@ -211,6 +220,29 @@ function startFixtureServer() {
   <div class="g-recaptcha" data-sitekey="mock-visible-sitekey" style="width: 304px; height: 78px; border: 1px solid #ccc;">
     Mock CAPTCHA widget
   </div>
+</body>
+</html>`;
+
+  const SECOND_HTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Second Research Tab</title></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 32px; max-width: 720px; line-height: 1.5;">
+  <h1>Second Research Tab</h1>
+  <p>This background tab was opened by BrowserPilot during a multi-tab research workflow.</p>
+  <ul id="facts-list">
+    <li class="fact">Multi-tab fact A: 42</li>
+    <li class="fact">Multi-tab fact B: verified</li>
+  </ul>
+  <button id="second-action-btn" type="button">Acknowledge Research</button>
+</body>
+</html>`;
+
+  const USER_TAB_HTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>User Private Tab</title></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 32px;">
+  <h1>User Private Tab</h1>
+  <p id="user-tab-secret">Opened manually by the user — requires HITL approval before the agent may switch to it.</p>
 </body>
 </html>`;
 
@@ -303,6 +335,60 @@ function startFixtureServer() {
       return finalMsg('CAPTCHA_DONE');
     }
 
+    // Scenario E: Multi-tab E2E workflow
+    if (userPrompt.includes('[MULTITAB]')) {
+      if (toolMsgs.length === 0) return toolCall('mt1', 'list_tabs', {});
+      if (toolMsgs.length === 1) {
+        state.multitab.listTabs = JSON.parse(toolMsgs[0].content);
+        return toolCall('mt2', 'open_tab', { url: '/second' });
+      }
+      if (toolMsgs.length === 2) {
+        state.multitab.openTab = JSON.parse(toolMsgs[1].content);
+        return toolCall('mt3', 'get_page_context', { includeText: true });
+      }
+      if (toolMsgs.length === 3) {
+        state.multitab.secondContext = JSON.parse(toolMsgs[2].content);
+        return toolCall('mt4', 'extract_data', { selector: '.fact', limit: 10 });
+      }
+      if (toolMsgs.length === 4) {
+        state.multitab.secondExtract = JSON.parse(toolMsgs[3].content);
+        return toolCall('mt5', 'switch_tab', { tabId: state.multitab.listTabs.targetTabId });
+      }
+      if (toolMsgs.length === 5) {
+        state.multitab.switchBack = JSON.parse(toolMsgs[4].content);
+        return toolCall('mt6', 'close_tab', { tabId: state.multitab.openTab.tabId });
+      }
+      if (toolMsgs.length === 6) {
+        state.multitab.closeOwned = JSON.parse(toolMsgs[5].content);
+        return toolCall('mt7', 'close_tab', { tabId: state.multitab.listTabs.targetTabId });
+      }
+      if (toolMsgs.length === 7) {
+        state.multitab.closeRoot = JSON.parse(toolMsgs[6].content);
+      }
+      return finalMsg(
+        'MULTITAB_SUCCESS: listed tabs, opened /second, extracted facts, switched back to root, closed owned tab, and rejected closing root tab.',
+      );
+    }
+
+    // Scenario F: switch_tab HITL confirmation on user-opened non-allowed tab
+    if (userPrompt.includes('[SWITCH_HITL]')) {
+      if (toolMsgs.length === 0) return toolCall('sh1', 'list_tabs', {});
+      if (toolMsgs.length === 1) {
+        const listed = JSON.parse(toolMsgs[0].content);
+        const userTab = (listed.tabs || []).find((t) => t.url.includes('/user-tab'));
+        state.multitab.userTabId = userTab?.tabId;
+        return toolCall('sh2', 'switch_tab', { tabId: userTab.tabId });
+      }
+      state.multitab.switchDenied = JSON.parse(toolMsgs[1].content);
+      return finalMsg('SWITCH_HITL_HANDLED: ' + toolMsgs[1].content);
+    }
+
+    // Scenario G: Multi-tab panel-close disconnect cleanup
+    if (userPrompt.includes('[MULTITAB_DISCONNECT]')) {
+      if (toolMsgs.length === 0) return toolCall('md1', 'open_tab', { url: '/second' });
+      return toolCall(`md_wait_${toolMsgs.length}`, 'wait_briefly', { ms: 2000 });
+    }
+
     return finalMsg('OK');
   }
 
@@ -324,6 +410,12 @@ function startFixtureServer() {
       req.on('end', async () => {
         const body = JSON.parse(raw || '{}');
         state.llmRequests.push(body);
+        const msgs = body.messages || [];
+        const userPrompt = [...msgs].reverse().find((m) => m.role === 'user')?.content || '';
+        const toolMsgs = msgs.filter((m) => m.role === 'tool');
+        if (userPrompt.includes('[MULTITAB]') && toolMsgs.length === 4 && state.holdBeforeSwitch) {
+          await state.holdBeforeSwitch;
+        }
         if (state.slowToolDelayMs > 0) {
           await new Promise((r) => setTimeout(r, state.slowToolDelayMs));
         }
@@ -343,6 +435,18 @@ function startFixtureServer() {
     if (req.url === '/captcha-fixture') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(CAPTCHA_HTML);
+      return;
+    }
+
+    if (req.url === '/second') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(SECOND_HTML);
+      return;
+    }
+
+    if (req.url === '/user-tab') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(USER_TAB_HTML);
       return;
     }
 
@@ -696,37 +800,236 @@ try {
     );
   });
 
-  // TEST 6: Tab pinning + closing panel clears overlay via port.onDisconnect
-  await test('Live Chrome: closing panel mid-run clears pinned tab overlay via port.onDisconnect', async () => {
+  const captureScreenshot = async (sessionId, filename, { bringToFront = false } = {}) => {
+    if (!CAPTURE_SCREENSHOTS) return;
+    fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+    if (bringToFront) {
+      await cdp.send('Page.bringToFront', {}, sessionId);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+    const outPath = path.join(SCREENSHOT_DIR, filename);
+    fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
+    console.log(`SHOT  ${path.relative(ROOT, outPath)}`);
+  };
+
+  // TEST 6: Multi-tab E2E workflow (list_tabs -> open_tab -> context/extract -> switch_tab -> close_tab)
+  await test('Live Chrome: multi-tab workflow (list_tabs, open_tab, extract in /second, switch_tab, close_tab guards)', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(
       () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'BrowserPilot Live Fixture'`),
-      { label: 'home reload for disconnect test' },
+      { label: 'home reload for multitab test' },
+    );
+    // Clear chat log so the multi-tab transcript screenshot is clean and focused
+    await cdp.eval(panelSession, `document.getElementById('chat-log').innerHTML = ''`);
+
+    // Hold mock LLM right after extract_data on /second so we can verify & screenshot the active overlay
+    fixture.state.holdBeforeSwitch = new Promise((resolve) => {
+      fixture.state.releaseBeforeSwitch = resolve;
+    });
+
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[MULTITAB] Open /second in background, extract facts, switch back, close owned tab, and test root close guard';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    try {
+      // Wait for the agent-opened /second tab to appear and render the operating overlay
+      const secondTarget = await waitFor(
+        async () => {
+          const { targetInfos } = await cdp.send('Target.getTargets');
+          return targetInfos.find((t) => t.type === 'page' && t.url === fixture.baseUrl + '/second');
+        },
+        { timeoutMs: 15000, label: '/second tab created by open_tab' },
+      );
+      const { sessionId: secondSession } = await cdp.send('Target.attachToTarget', {
+        targetId: secondTarget.targetId,
+        flatten: true,
+      });
+      await cdp.send('Page.enable', {}, secondSession);
+      await cdp.send('Runtime.enable', {}, secondSession);
+
+      await waitFor(
+        () => cdp.eval(secondSession, `!!document.getElementById('browserpilot-overlay-host')`),
+        { timeoutMs: 12000, label: 'operating overlay active on /second tab' },
+      );
+
+      // Verify open_tab({ url: '/second' }) did not steal focus (default focus: false)
+      const activeUrlBeforeShot = await cdp.eval(
+        swSession,
+        `(async () => { const [t] = await chrome.tabs.query({ active: true, windowType: 'normal' }); return t?.url; })()`,
+      );
+      assert.equal(activeUrlBeforeShot, fixture.baseUrl + '/', 'open_tab with default focus:false must not steal focus from root tab');
+
+      await captureScreenshot(secondSession, 'second-tab-overlay.png', { bringToFront: true });
+      // Restore focus to root tab so the normal window stays consistent
+      await cdp.send('Page.bringToFront', {}, pageSession);
+    } finally {
+      fixture.state.releaseBeforeSwitch?.();
+      fixture.state.holdBeforeSwitch = null;
+      fixture.state.releaseBeforeSwitch = null;
+    }
+
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('MULTITAB_SUCCESS')`),
+      { timeoutMs: 15000, label: 'MULTITAB_SUCCESS in chat log' },
+    );
+
+    // Scroll chat log to bottom and capture the multi-tab transcript screenshot
+    await cdp.eval(panelSession, `(() => { const el = document.getElementById('chat-log'); el.scrollTop = el.scrollHeight; })()`);
+    await captureScreenshot(panelSession, 'sidepanel-multitab-transcript.png');
+
+    const mt = fixture.state.multitab;
+    assert.equal(mt.listTabs?.ok, true, 'list_tabs must succeed');
+    assert.ok(mt.listTabs.tabs.some((t) => t.url === fixture.baseUrl + '/' && t.isTarget), 'list_tabs must mark root tab as target');
+    assert.equal(mt.openTab?.ok, true, 'open_tab(/second) must succeed');
+    assert.equal(mt.secondContext?.title, 'Second Research Tab', 'get_page_context must inspect /second tab');
+    assert.equal(mt.secondExtract?.ok, true, 'extract_data on /second must succeed');
+    const factTexts = (mt.secondExtract.items || []).map((i) => i.text).join('\n');
+    assert.ok(factTexts.includes('Multi-tab fact A: 42'), `Expected /second facts, got: ${factTexts}`);
+    assert.equal(mt.switchBack?.ok, true, 'switch_tab back to root must succeed');
+    assert.equal(mt.closeOwned?.ok, true, 'close_tab on agent-owned /second tab must succeed');
+    assert.equal(mt.closeRoot?.ok, false, 'close_tab on root tab must be rejected');
+
+    // Verify /second tab is actually gone and root tab overlay was cleaned up
+    const secondStillOpen = await cdp.eval(
+      swSession,
+      `(async () => (await chrome.tabs.query({})).some((t) => t.url === ${JSON.stringify(fixture.baseUrl + '/second')}))()`,
+    );
+    assert.equal(secondStillOpen, false, 'Agent-owned /second tab must be closed');
+    const rootOverlayAfter = await cdp.eval(pageSession, `!!document.getElementById('browserpilot-overlay-host')`);
+    assert.equal(rootOverlayAfter, false, 'Root tab overlay must be cleared after multi-tab run');
+  });
+
+  // TEST 7: switch_tab to a user-opened non-allowed tab shows HITL banner & Deny blocks it
+  await test('Live Chrome: switch_tab to user-opened non-allowed tab pauses with HITL banner & Deny blocks it', async () => {
+    // Open a user-opened tab in the same normal window (inactive so root stays active)
+    const userTabId = await cdp.eval(
+      swSession,
+      `(async () => {
+        const [root] = await chrome.tabs.query({ active: true, windowType: 'normal' });
+        const created = await chrome.tabs.create({ windowId: root.windowId, url: ${JSON.stringify(fixture.baseUrl + '/user-tab')}, active: false });
+        return created.id;
+      })()`,
+    );
+    const userTarget = await waitFor(
+      async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        return targetInfos.find((t) => t.type === 'page' && t.url === fixture.baseUrl + '/user-tab');
+      },
+      { label: 'user-opened /user-tab target' },
+    );
+    const { sessionId: userTabSession } = await cdp.send('Target.attachToTarget', {
+      targetId: userTarget.targetId,
+      flatten: true,
+    });
+    await cdp.send('Runtime.enable', {}, userTabSession);
+    await waitFor(
+      () => cdp.eval(userTabSession, `document.readyState === 'complete' && document.title === 'User Private Tab'`),
+      { label: '/user-tab load' },
+    );
+
+    try {
+      await cdp.eval(
+        panelSession,
+        `(() => {
+          document.getElementById('prompt-input').value = '[SWITCH_HITL] Try switching to the user private tab';
+          document.getElementById('composer').requestSubmit();
+        })()`,
+      );
+
+      // Wait for HITL banner asking for permission to switch to the user-opened tab
+      await waitFor(
+        () =>
+          cdp.eval(
+            panelSession,
+            `!document.getElementById('hitl-banner').classList.contains('hidden') && document.getElementById('hitl-banner').textContent.includes('User Private Tab')`,
+          ),
+        { timeoutMs: 12000, label: 'switch_tab HITL confirmation banner' },
+      );
+
+      await captureScreenshot(panelSession, 'switch-tab-hitl-banner.png');
+
+      // Click Deny
+      await cdp.eval(panelSession, `document.getElementById('hitl-cancel-btn').click()`);
+      await waitFor(
+        () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('SWITCH_HITL_HANDLED')`),
+        { timeoutMs: 12000, label: 'SWITCH_HITL_HANDLED in chat log' },
+      );
+
+      assert.equal(fixture.state.multitab.switchDenied?.ok, false, 'Denied switch_tab must return ok: false');
+      assert.equal(fixture.state.multitab.switchDenied?.denied, true, 'Denied switch_tab must return denied: true');
+      const userTabHasOverlay = await cdp.eval(userTabSession, `!!document.getElementById('browserpilot-overlay-host')`);
+      assert.equal(userTabHasOverlay, false, 'Denied user tab must never receive operating overlay');
+    } finally {
+      await cdp.eval(swSession, `chrome.tabs.remove(${userTabId}).catch(() => {})`);
+    }
+  });
+
+  // TEST 8: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
+  await test('Live Chrome: closing panel mid-run clears overlays on ALL pinned tabs via BROWSERPILOT_PIN_TABS', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'BrowserPilot Live Fixture'`),
+      { label: 'home reload for multi-tab disconnect test' },
     );
 
     await cdp.eval(
       panelSession,
       `(() => {
-        document.getElementById('prompt-input').value = '[ABORT] Keep running while panel closes';
+        document.getElementById('prompt-input').value = '[MULTITAB_DISCONNECT] Open /second and keep running while panel closes';
         document.getElementById('composer').requestSubmit();
       })()`,
     );
 
-    // Wait for overlay to appear on pinned tab
+    const secondTarget = await waitFor(
+      async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        return targetInfos.find((t) => t.type === 'page' && t.url === fixture.baseUrl + '/second');
+      },
+      { timeoutMs: 12000, label: '/second tab for disconnect test' },
+    );
+    const { sessionId: secondSession } = await cdp.send('Target.attachToTarget', {
+      targetId: secondTarget.targetId,
+      flatten: true,
+    });
+    await cdp.send('Runtime.enable', {}, secondSession);
+
+    // Wait for overlay to be active on the agent-opened /second tab
     await waitFor(
-      () => cdp.eval(pageSession, `!!document.getElementById('browserpilot-overlay-host')`),
-      { label: 'overlay active before panel close' },
+      () => cdp.eval(secondSession, `!!document.getElementById('browserpilot-overlay-host')`),
+      { timeoutMs: 12000, label: 'overlay active on /second before panel close' },
     );
 
-    // Close the sidepanel popup window directly; background.js port.onDisconnect must clean up the overlay
+    // Also ensure root tab has an active overlay so we prove port.onDisconnect clears EVERY pinned tab
+    await cdp.eval(
+      swSession,
+      `(async () => {
+        const [root] = await chrome.tabs.query({ active: true, windowType: 'normal' });
+        await chrome.tabs.sendMessage(root.id, { type: 'BROWSERPILOT_OPERATING_UI', active: true, actionText: 'Pinned root tab' });
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(pageSession, `!!document.getElementById('browserpilot-overlay-host')`),
+      { label: 'overlay active on root tab before panel close' },
+    );
+
+    // Close the sidepanel popup window directly; background.js port.onDisconnect must clean up ALL pinned tabs
     await cdp.send('Target.closeTarget', { targetId: panelTarget.targetId });
     await waitFor(
-      () => cdp.eval(pageSession, `!document.getElementById('browserpilot-overlay-host')`),
-      { label: 'overlay cleared after panel close' },
+      async () => {
+        const rootGone = await cdp.eval(pageSession, `!document.getElementById('browserpilot-overlay-host')`);
+        const secondGone = await cdp.eval(secondSession, `!document.getElementById('browserpilot-overlay-host')`);
+        return rootGone && secondGone;
+      },
+      { label: 'overlays cleared on ALL pinned tabs after panel close' },
     );
   });
 
-  // TEST 7: Zero uncaught exceptions across SW, side panel, and webpage
+  // TEST 9: Zero uncaught exceptions across SW, side panel, and webpage
   await test('Live Chrome: zero uncaught exceptions across service worker, side panel, and webpage', async () => {
     assert.deepEqual(exceptions, [], `Uncaught browser exceptions detected: ${JSON.stringify(exceptions)}`);
   });
