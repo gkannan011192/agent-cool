@@ -32,6 +32,10 @@ const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '../../../..');
 const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
 const HEADED = process.argv.includes('--headed');
+const CAPTURE_STEP_LIMIT_ARG = process.argv.find((a) => a.startsWith('--capture-step-limit-dir='));
+const CAPTURE_STEP_LIMIT_DIR = CAPTURE_STEP_LIMIT_ARG
+  ? CAPTURE_STEP_LIMIT_ARG.slice('--capture-step-limit-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -335,7 +339,20 @@ function startFixtureServer() {
       return finalMsg('CAPTCHA_DONE');
     }
 
-    // Scenario E: Multi-tab E2E workflow
+    // Scenario E: Step-limit pause -> Continue (+25 steps) -> complete
+    if (userPrompt.includes('[STEP_LIMIT_CONTINUE]')) {
+      if (toolMsgs.length < 25) {
+        return toolCall('slc_' + (toolMsgs.length + 1), 'extract_data', { selector: 'h1', limit: 1 });
+      }
+      return finalMsg('STEP_LIMIT_CONTINUED_SUCCESS: completed after extending step budget.');
+    }
+
+    // Scenario F: Step-limit pause -> Stop -> clean stop notice
+    if (userPrompt.includes('[STEP_LIMIT_STOP]')) {
+      return toolCall('sls_' + (toolMsgs.length + 1), 'extract_data', { selector: 'h1', limit: 1 });
+    }
+
+    // Scenario G: Multi-tab E2E workflow
     if (userPrompt.includes('[MULTITAB]')) {
       if (toolMsgs.length === 0) return toolCall('mt1', 'list_tabs', {});
       if (toolMsgs.length === 1) {
@@ -370,7 +387,7 @@ function startFixtureServer() {
       );
     }
 
-    // Scenario F: switch_tab HITL confirmation on user-opened non-allowed tab
+    // Scenario H: switch_tab HITL confirmation on user-opened non-allowed tab
     if (userPrompt.includes('[SWITCH_HITL]')) {
       if (toolMsgs.length === 0) return toolCall('sh1', 'list_tabs', {});
       if (toolMsgs.length === 1) {
@@ -383,7 +400,7 @@ function startFixtureServer() {
       return finalMsg('SWITCH_HITL_HANDLED: ' + toolMsgs[1].content);
     }
 
-    // Scenario G: Multi-tab panel-close disconnect cleanup
+    // Scenario I: Multi-tab panel-close disconnect cleanup
     if (userPrompt.includes('[MULTITAB_DISCONNECT]')) {
       if (toolMsgs.length === 0) return toolCall('md1', 'open_tab', { url: '/second' });
       return toolCall(`md_wait_${toolMsgs.length}`, 'wait_briefly', { ms: 2000 });
@@ -800,6 +817,109 @@ try {
     );
   });
 
+  // TEST 6: Step-limit pause -> Continue (+25 steps) & Stop branches
+  await test('Live Chrome: step limit pauses at 25 steps, Continue (+25 steps) completes, Stop exits cleanly', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'BrowserPilot Live Fixture'`),
+      { label: 'home reload for step-limit test' },
+    );
+
+    const captureFrame = async (filename) => {
+      if (!CAPTURE_STEP_LIMIT_DIR) return;
+      fs.mkdirSync(CAPTURE_STEP_LIMIT_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, panelSession);
+      fs.writeFileSync(path.join(CAPTURE_STEP_LIMIT_DIR, filename), Buffer.from(data, 'base64'));
+    };
+
+    // Clear prior chat so frames and assertions stay focused
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+
+    // 6a. Continue (+25 steps) branch
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[STEP_LIMIT_CONTINUE] Run 25+ step extraction';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    if (CAPTURE_STEP_LIMIT_DIR) {
+      await waitFor(
+        () =>
+          cdp.eval(
+            panelSession,
+            `document.getElementById('chat-log').textContent.includes('extract_data') && document.getElementById('hitl-banner').classList.contains('hidden')`,
+          ),
+        { timeoutMs: 15000, intervalMs: 30, label: 'running step-limit progress frame' },
+      );
+      await captureFrame('frame-01.png');
+    }
+
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `!document.getElementById('hitl-banner').classList.contains('hidden') &&
+           document.getElementById('hitl-title').textContent.includes('Step Limit Reached') &&
+           document.getElementById('hitl-resume-btn').textContent.includes('Continue (+25 steps)')`,
+        ),
+      { timeoutMs: 25000, label: 'Step Limit Reached banner (Continue branch)' },
+    );
+    await captureFrame('frame-02.png');
+
+    // Click Continue (+25 steps)
+    await cdp.eval(panelSession, `document.getElementById('hitl-resume-btn').click()`);
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `document.getElementById('chat-log').textContent.includes('STEP_LIMIT_CONTINUED_SUCCESS') &&
+           document.getElementById('hitl-banner').classList.contains('hidden') &&
+           !document.getElementById('send-btn').classList.contains('hidden')`,
+        ),
+      { timeoutMs: 15000, label: 'STEP_LIMIT_CONTINUED_SUCCESS completion' },
+    );
+    const continueLog = await cdp.eval(panelSession, `document.getElementById('chat-log').textContent`);
+    assert.ok(continueLog.includes('|| paused at step limit (25/25)'), 'Expected pause trace line in chat log');
+    assert.ok(continueLog.includes('|> continued (+25 steps)'), 'Expected continued trace line in chat log');
+    await captureFrame('frame-03.png');
+
+    // 6b. Stop branch
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[STEP_LIMIT_STOP] Run until stopped at step limit';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `!document.getElementById('hitl-banner').classList.contains('hidden') &&
+           document.getElementById('hitl-title').textContent.includes('Step Limit Reached') &&
+           document.getElementById('hitl-cancel-btn').textContent.trim() === 'Stop'`,
+        ),
+      { timeoutMs: 25000, label: 'Step Limit Reached banner (Stop branch)' },
+    );
+
+    await cdp.eval(panelSession, `document.getElementById('hitl-cancel-btn').click()`);
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `document.getElementById('chat-log').textContent.includes('Stopped at step limit (25 steps).') &&
+           document.getElementById('hitl-banner').classList.contains('hidden') &&
+           !document.getElementById('send-btn').classList.contains('hidden')`,
+        ),
+      { timeoutMs: 15000, label: 'Stopped at step limit notice' },
+    );
+    const stopLog = await cdp.eval(panelSession, `document.getElementById('chat-log').textContent`);
+    assert.ok(stopLog.includes('|> stopped at step limit'), 'Expected stopped trace line in chat log');
+  });
+
   const captureScreenshot = async (sessionId, filename, { bringToFront = false } = {}) => {
     if (!CAPTURE_SCREENSHOTS) return;
     fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
@@ -813,7 +933,7 @@ try {
     console.log(`SHOT  ${path.relative(ROOT, outPath)}`);
   };
 
-  // TEST 6: Multi-tab E2E workflow (list_tabs -> open_tab -> context/extract -> switch_tab -> close_tab)
+  // TEST 7: Multi-tab E2E workflow (list_tabs -> open_tab -> context/extract -> switch_tab -> close_tab)
   await test('Live Chrome: multi-tab workflow (list_tabs, open_tab, extract in /second, switch_tab, close_tab guards)', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(
@@ -1029,7 +1149,7 @@ try {
     );
   });
 
-  // TEST 9: Zero uncaught exceptions across SW, side panel, and webpage
+  // TEST 10: Zero uncaught exceptions across SW, side panel, and webpage
   await test('Live Chrome: zero uncaught exceptions across service worker, side panel, and webpage', async () => {
     assert.deepEqual(exceptions, [], `Uncaught browser exceptions detected: ${JSON.stringify(exceptions)}`);
   });

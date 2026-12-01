@@ -752,6 +752,8 @@ function waitForHITLBanner({
   operatingText = 'Paused — waiting for user',
   stepPausedLine = '|| paused for user action',
   stepResumedLine = '|> resumed by user',
+  stepCancelledLine = '|> action denied by user',
+  cancelledBodyText = 'Continuing...',
   view,
   stepLines,
   signal,
@@ -801,9 +803,9 @@ function waitForHITLBanner({
         reject(new DOMException('Cancelled by user', 'AbortError'));
       } else {
         els.stepStatus.textContent = 'Running autonomously...';
-        updateBodyView(view, 'Continuing...');
-        setTabOperating(true, 'Continuing...', tabId);
-        stepLines.push('|> action denied by user');
+        updateBodyView(view, cancelledBodyText);
+        setTabOperating(true, cancelledBodyText, tabId);
+        stepLines.push(stepCancelledLine);
         updateStepsView(view, stepLines);
         resolve(false);
       }
@@ -1399,11 +1401,44 @@ async function runAgent(promptText) {
     currentTabUrl: '',
     promptText,
     steps: 0,
+    stepLimit: MAX_STEPS,
     consecutiveFailures: 0,
     stopNotice: '',
     fatalStop: false,
     dismissedChallengeTextKeys: new Set(),
   };
+
+  async function ensureStepBudget() {
+    if (runState.steps < runState.stepLimit) return true;
+    const shouldContinue = await waitForHITLBanner({
+      title: 'Step Limit Reached',
+      reason:
+        'Completed ' +
+        runState.steps +
+        ' steps. Continue for ' +
+        MAX_STEPS +
+        ' more steps or stop here?',
+      confirmLabel: 'Continue (+' + MAX_STEPS + ' steps)',
+      cancelLabel: 'Stop',
+      abortOnCancel: false,
+      operatingText: 'Paused — step limit reached',
+      stepPausedLine: '|| paused at step limit (' + runState.steps + '/' + runState.stepLimit + ')',
+      stepResumedLine: '|> continued (+' + MAX_STEPS + ' steps)',
+      stepCancelledLine: '|> stopped at step limit',
+      cancelledBodyText: 'Stopping...',
+      view,
+      stepLines,
+      signal,
+      tabId: runState.targetTabId,
+    });
+    throwIfAborted(signal);
+    if (!shouldContinue) {
+      runState.stopNotice = 'Stopped at step limit (' + runState.steps + ' steps).';
+      return false;
+    }
+    runState.stepLimit += MAX_STEPS;
+    return true;
+  }
 
   try {
     const tabRes = await ext.runtime.sendMessage({ type: 'BROWSERPILOT_GET_ACTIVE_TAB' });
@@ -1473,12 +1508,10 @@ async function runAgent(promptText) {
 
       while (true) {
         throwIfAborted(signal);
-        if (runState.steps >= MAX_STEPS) {
-          runState.stopNotice = 'Stopped: reached maximum step limit (' + MAX_STEPS + ').';
-          break;
-        }
+        if (!(await ensureStepBudget())) break;
         runState.steps += 1;
-        els.stepStatus.textContent = 'Step ' + runState.steps + '/' + MAX_STEPS + ' — thinking...';
+        els.stepStatus.textContent =
+          'Step ' + runState.steps + '/' + runState.stepLimit + ' — thinking...';
 
         const res = await fetch(
           'https://generativelanguage.googleapis.com/v1beta/models/' +
@@ -1574,12 +1607,10 @@ async function runAgent(promptText) {
 
       while (true) {
         throwIfAborted(signal);
-        if (runState.steps >= MAX_STEPS) {
-          runState.stopNotice = 'Stopped: reached maximum step limit (' + MAX_STEPS + ').';
-          break;
-        }
+        if (!(await ensureStepBudget())) break;
         runState.steps += 1;
-        els.stepStatus.textContent = 'Step ' + runState.steps + '/' + MAX_STEPS + ' — thinking...';
+        els.stepStatus.textContent =
+          'Step ' + runState.steps + '/' + runState.stepLimit + ' — thinking...';
 
         const res = await fetch(endpoint, {
           method: 'POST',
@@ -1680,12 +1711,10 @@ async function runAgent(promptText) {
 
       while (true) {
         throwIfAborted(signal);
-        if (runState.steps >= MAX_STEPS) {
-          runState.stopNotice = 'Stopped: reached maximum step limit (' + MAX_STEPS + ').';
-          break;
-        }
+        if (!(await ensureStepBudget())) break;
         runState.steps += 1;
-        els.stepStatus.textContent = 'Step ' + runState.steps + '/' + MAX_STEPS + ' — thinking...';
+        els.stepStatus.textContent =
+          'Step ' + runState.steps + '/' + runState.stepLimit + ' — thinking...';
 
         const headers = { 'Content-Type': 'application/json' };
         if (shouldSendAuth) {
