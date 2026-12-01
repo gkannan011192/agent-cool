@@ -15,7 +15,13 @@
           <span id="provider-summary" class="muted">Gemini</span>
         </div>
         <div class="header-actions">
-          <button id="toggle-settings" class="btn-ghost" type="button">Settings</button>
+          <button
+            id="toggle-settings"
+            class="btn-ghost"
+            type="button"
+            aria-expanded="false"
+            aria-controls="settings-panel"
+          >Settings</button>
           <button id="clear-chat" class="btn-ghost" type="button">Clear</button>
         </div>
       </header>
@@ -39,20 +45,33 @@
         </label>
         <label class="field">
           <span>Model ID</span>
-          <input id="model-input" type="text" value="gemini-4-hydrogen" />
+          <input id="model-input" type="text" value="gemini-4-hydrogen" autocomplete="off" spellcheck="false" />
         </label>
         <label id="baseurl-field" class="field hidden">
           <span>Endpoint URL</span>
-          <input id="baseurl-input" type="text" placeholder="http://localhost:11434/v1/chat/completions" />
+          <input
+            id="baseurl-input"
+            type="text"
+            placeholder="http://localhost:11434/v1/chat/completions"
+            autocomplete="off"
+            spellcheck="false"
+          />
         </label>
         <label id="key-field" class="field">
-          <span>API Key (stored locally in extension)</span>
-          <input id="apikey-input" type="password" placeholder="Paste provider API key" />
+          <span>API Key (stored locally per provider)</span>
+          <input
+            id="apikey-input"
+            type="password"
+            placeholder="Paste provider API key"
+            autocomplete="off"
+            spellcheck="false"
+          />
         </label>
+        <p id="settings-notice" class="settings-notice hidden" role="alert"></p>
         <button id="save-settings" class="btn-primary" type="button">Save Settings</button>
       </section>
 
-      <main id="chat-log" class="chat-log">
+      <main id="chat-log" class="chat-log" aria-live="polite">
         <div class="empty-state">
           <p class="empty-title">Autonomous Tab Agent</p>
           <p class="empty-sub">Ask BrowserPilot to inspect, summarize, fill forms, click elements, or extract structured data from your active browser tab.</p>
@@ -61,7 +80,7 @@
 
       <section id="hitl-banner" class="hitl-banner hidden" role="alert">
         <div class="hitl-text">
-          <strong>Human Verification Required</strong>
+          <strong id="hitl-title">Human Verification Required</strong>
           <span id="hitl-reason">Complete the verification in the browser tab, then click Resume.</span>
         </div>
         <div class="hitl-actions">
@@ -71,9 +90,14 @@
       </section>
 
       <form id="composer" class="composer">
-        <textarea id="prompt-input" rows="2" placeholder="Instruct the agent on this tab..."></textarea>
+        <textarea
+          id="prompt-input"
+          rows="2"
+          aria-label="Instruct the agent on this tab"
+          placeholder="Instruct the agent on this tab... (Enter to run, Shift+Enter for newline)"
+        ></textarea>
         <div class="composer-row">
-          <span id="step-status" class="muted">Autonomous mode</span>
+          <span id="step-status" class="muted" aria-live="polite">Autonomous mode</span>
           <button id="stop-btn" class="btn-danger hidden" type="button">Stop</button>
           <button id="send-btn" class="btn-primary" type="submit">Run</button>
         </div>

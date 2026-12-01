@@ -1,0 +1,740 @@
+#!/usr/bin/env node
+// Zero-dependency live browser E2E test runner for BrowserPilot.
+// Launches real Chrome/Chromium/Edge via CDP (Node built-in WebSocket + http),
+// loads dist/chrome/ as an unpacked MV3 extension, serves a local fixture web app
+// plus a deterministic mock OpenAI-compatible LLM server, and verifies:
+//   1. Unpacked MV3 load, zero SW/panel/page exceptions & CSP errors, settings persistence
+//   2. Full E2E autonomous run (get_page_context + Shadow DOM + password redaction +
+//      invisible-reCAPTCHA non-blocking, type_text, select_option, click_element,
+//      Shadow DOM overlay rendering, extract_data ignore filtering, navigate_tab)
+//   3. Live cross-origin host:port navigation HITL confirmation & denial
+//   4. Live in-page HUD Stop button abort & overlay cleanup
+//   5. Live visible CAPTCHA fixture HITL pause guardrail (never clicks/solves)
+//
+// Usage:
+//   node .agents/skills/local-testing/scripts/live-browser-test.mjs [--headed]
+//   BROWSER_BIN="/path/to/chrome" node .agents/skills/local-testing/scripts/live-browser-test.mjs
+
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '../../../..');
+const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
+const HEADED = process.argv.includes('--headed');
+
+// ---------------------------------------------------------------------------
+// 1. Minimal zero-dependency CDP client over Node's built-in WebSocket
+// ---------------------------------------------------------------------------
+class CDPClient {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.ws = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+  }
+
+  async connect() {
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.wsUrl);
+      this.ws = ws;
+      ws.addEventListener('open', () => resolve(), { once: true });
+      ws.addEventListener('error', (err) => reject(new Error(`CDP WebSocket error: ${err?.message || err}`)), {
+        once: true,
+      });
+      ws.addEventListener('message', (evt) => {
+        const msg = JSON.parse(String(evt.data));
+        if (msg.id) {
+          const p = this.pending.get(msg.id);
+          if (!p) return;
+          this.pending.delete(msg.id);
+          if (msg.error) p.reject(new Error(`CDP ${p.method}: ${msg.error.message}`));
+          else p.resolve(msg.result);
+        } else if (msg.method) {
+          const key = `${msg.sessionId || ''}:${msg.method}`;
+          for (const fn of this.listeners.get(key) || []) fn(msg.params);
+          for (const fn of this.listeners.get(`*:${msg.method}`) || []) fn(msg.params, msg.sessionId);
+        }
+      });
+    });
+  }
+
+  send(method, params = {}, sessionId = undefined) {
+    const id = this.nextId++;
+    const payload = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, method });
+      this.ws.send(JSON.stringify(payload));
+    });
+  }
+
+  on(method, fn, sessionId = '*') {
+    const key = `${sessionId}:${method}`;
+    if (!this.listeners.has(key)) this.listeners.set(key, new Set());
+    this.listeners.get(key).add(fn);
+    return () => this.listeners.get(key)?.delete(fn);
+  }
+
+  async eval(sessionId, expression) {
+    const res = await this.send(
+      'Runtime.evaluate',
+      { expression, awaitPromise: true, returnByValue: true },
+      sessionId,
+    );
+    if (res.exceptionDetails) {
+      const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text;
+      throw new Error(`Runtime.evaluate exception: ${desc}`);
+    }
+    return res.result?.value;
+  }
+
+  close() {
+    try {
+      this.ws?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function waitFor(fn, { timeoutMs = 12000, intervalMs = 120, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastVal;
+  while (Date.now() < deadline) {
+    lastVal = await fn();
+    if (lastVal) return lastVal;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label} (last=${JSON.stringify(lastVal)})`);
+}
+
+function findBrowserBinary() {
+  if (process.env.BROWSER_BIN && fs.existsSync(process.env.BROWSER_BIN)) {
+    return process.env.BROWSER_BIN;
+  }
+  const candidates =
+    process.platform === 'darwin'
+      ? [
+          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+          '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+          '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        ]
+      : process.platform === 'win32'
+        ? [
+            'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+          ]
+        : [
+            '/usr/bin/google-chrome',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/usr/bin/microsoft-edge',
+          ];
+
+  for (const bin of candidates) {
+    if (fs.existsSync(bin)) return bin;
+  }
+  throw new Error('No Chromium-based browser found. Set BROWSER_BIN=/path/to/chrome.');
+}
+
+// ---------------------------------------------------------------------------
+// 2. Local Fixture Web App + Deterministic Mock OpenAI-Compatible LLM Server
+// ---------------------------------------------------------------------------
+function startFixtureServer() {
+  const state = {
+    lastPageContext: null,
+    lastExtractResult: null,
+    llmRequests: [],
+    slowToolDelayMs: 0,
+  };
+
+  const HOME_HTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>BrowserPilot Live Fixture</title></head>
+<body style="font-family: sans-serif; padding: 20px;">
+  <h1>BrowserPilot Live Test Page</h1>
+  <form id="demo-form">
+    <label for="name-input">Name</label>
+    <input id="name-input" name="full_name" type="text" placeholder="Enter name" />
+    <label for="pw-input">Password</label>
+    <input id="pw-input" name="user_password" type="password" value="live-secret-password-99" />
+    <label for="plan-select">Plan</label>
+    <select id="plan-select" name="plan">
+      <option value="free">Free</option>
+      <option value="pro">Pro Plan</option>
+    </select>
+    <button id="apply-btn" type="button">Apply Changes</button>
+    <button id="invisible-recaptcha-btn" type="button" class="g-recaptcha" data-sitekey="fake-sitekey" data-size="invisible">Silent Submit</button>
+  </form>
+  <p id="status-output">Waiting</p>
+  <div id="shadow-host"></div>
+  <div class="item">Alpha Item</div>
+  <div class="item">Beta Item</div>
+  <a id="checkout-link" href="/checkout">Go to Checkout</a>
+  <script>
+    document.getElementById('apply-btn').addEventListener('click', () => {
+      const name = document.getElementById('name-input').value;
+      const plan = document.getElementById('plan-select').value;
+      document.getElementById('status-output').textContent = 'Applied:' + name + ':' + plan;
+    });
+    const host = document.getElementById('shadow-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    const sbtn = document.createElement('button');
+    sbtn.id = 'shadow-btn';
+    sbtn.textContent = 'Shadow Action';
+    sbtn.addEventListener('click', () => { sbtn.textContent = 'Shadow Clicked'; });
+    sr.appendChild(sbtn);
+  </script>
+</body>
+</html>`;
+
+  const CHECKOUT_HTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Checkout Complete</title></head>
+<body><h1>Checkout Page</h1><p id="checkout-msg">Ready for checkout</p></body>
+</html>`;
+
+  const CAPTCHA_HTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Security Check</title></head>
+<body>
+  <h1>Verify you are human</h1>
+  <div class="g-recaptcha" data-sitekey="mock-visible-sitekey" style="width: 304px; height: 78px; border: 1px solid #ccc;">
+    Mock CAPTCHA widget
+  </div>
+</body>
+</html>`;
+
+  function buildMockLlmResponse(body) {
+    const msgs = body.messages || [];
+    const userPrompt = [...msgs].reverse().find((m) => m.role === 'user')?.content || '';
+    const toolMsgs = msgs.filter((m) => m.role === 'tool');
+
+    const toolCall = (id, name, args) => ({
+      choices: [
+        {
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+          },
+        },
+      ],
+    });
+    const finalMsg = (content) => ({
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content } }],
+    });
+
+    // Scenario A: Full E2E flow
+    if (userPrompt.includes('[E2E]')) {
+      if (toolMsgs.length === 0) return toolCall('tc1', 'get_page_context', { includeText: true });
+      if (toolMsgs.length === 1) {
+        const ctx = JSON.parse(toolMsgs[0].content);
+        state.lastPageContext = ctx;
+        const nameEl = ctx.elements.find((e) => e.name === 'full_name');
+        const planEl = ctx.elements.find((e) => e.name === 'plan');
+        const applyEl = ctx.elements.find((e) => e.text === 'Apply Changes');
+        const shadowEl = ctx.elements.find((e) => e.text === 'Shadow Action');
+        return {
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  { id: 'tc2', type: 'function', function: { name: 'type_text', arguments: JSON.stringify({ agentId: nameEl.id, text: 'Ada Lovelace' }) } },
+                  { id: 'tc3', type: 'function', function: { name: 'select_option', arguments: JSON.stringify({ agentId: planEl.id, value: 'pro' }) } },
+                  { id: 'tc4', type: 'function', function: { name: 'click_element', arguments: JSON.stringify({ agentId: applyEl.id }) } },
+                  { id: 'tc5', type: 'function', function: { name: 'click_element', arguments: JSON.stringify({ agentId: shadowEl.id }) } },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (toolMsgs.length === 5) {
+        return {
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  { id: 'tc6a', type: 'function', function: { name: 'extract_data', arguments: JSON.stringify({ selector: '#status-output, #shadow-btn', limit: 10 }) } },
+                  { id: 'tc6b', type: 'function', function: { name: 'extract_data', arguments: JSON.stringify({ selector: 'div', limit: 10 }) } },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (toolMsgs.length === 7) {
+        state.lastMutationCheck = JSON.parse(toolMsgs[5].content);
+        state.lastExtractResult = JSON.parse(toolMsgs[6].content);
+        return toolCall('tc7', 'navigate_tab', { url: '/checkout' });
+      }
+      return finalMsg('E2E_SUCCESS: filled form, clicked shadow button, extracted items, navigated to checkout.');
+    }
+
+    // Scenario B: Cross-origin host:port HITL confirmation
+    if (userPrompt.includes('[CROSS_ORIGIN]')) {
+      if (toolMsgs.length === 0) return toolCall('co1', 'navigate_tab', { url: 'evil.com:8443/exfil' });
+      return finalMsg('CROSS_ORIGIN_HANDLED: ' + toolMsgs[0].content);
+    }
+
+    // Scenario C: HUD Stop / Abort during wait_briefly
+    if (userPrompt.includes('[ABORT]')) {
+      if (toolMsgs.length === 0) return toolCall('ab1', 'wait_briefly', { ms: 2000 });
+      return toolCall('ab2', 'wait_briefly', { ms: 2000 });
+    }
+
+    // Scenario D: Visible CAPTCHA HITL guardrail
+    if (userPrompt.includes('[CAPTCHA]')) {
+      if (toolMsgs.length === 0) return toolCall('cap1', 'get_page_context', { includeText: true });
+      return finalMsg('CAPTCHA_DONE');
+    }
+
+    return finalMsg('OK');
+  }
+
+  const server = http.createServer((req, res) => {
+    const cors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    };
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, cors);
+      res.end();
+      return;
+    }
+
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', async () => {
+        const body = JSON.parse(raw || '{}');
+        state.llmRequests.push(body);
+        if (state.slowToolDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, state.slowToolDelayMs));
+        }
+        const reply = buildMockLlmResponse(body);
+        res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(reply));
+      });
+      return;
+    }
+
+    if (req.url === '/checkout') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(CHECKOUT_HTML);
+      return;
+    }
+
+    if (req.url === '/captcha-fixture') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(CAPTCHA_HTML);
+      return;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(HOME_HTML);
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port, baseUrl: `http://127.0.0.1:${addr.port}`, state });
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 3. Launch Browser + Load Unpacked Extension via CDP
+// ---------------------------------------------------------------------------
+async function launchBrowser() {
+  const browserBin = findBrowserBinary();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpilot-live-'));
+  const args = [
+    ...(HEADED ? [] : ['--headless=new']),
+    '--remote-debugging-port=0',
+    '--enable-unsafe-extension-debugging',
+    `--user-data-dir=${userDataDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--window-size=1280,860',
+    'about:blank',
+  ];
+
+  const proc = spawn(browserBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderrBuf = '';
+  const wsUrl = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Browser did not emit DevTools ws URL within 15s.\nSTDERR:\n${stderrBuf.slice(-1500)}`));
+    }, 15000);
+    proc.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString();
+      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    });
+    proc.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Browser exited early with code ${code}.\nSTDERR:\n${stderrBuf.slice(-1500)}`));
+    });
+  });
+
+  const cdp = new CDPClient(wsUrl);
+  await cdp.connect();
+
+  const cleanup = () => {
+    cdp.close();
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      try {
+        fs.rmSync(userDataDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }, 300);
+  };
+
+  return { proc, cdp, cleanup, browserBin };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Main Test Runner
+// ---------------------------------------------------------------------------
+const results = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    results.push({ name, ok: true });
+    console.log(`PASS  ${name}`);
+  } catch (err) {
+    results.push({ name, ok: false, error: err });
+    console.error(`FAIL  ${name}\n      ${err?.stack || err}`);
+  }
+}
+
+console.log('Building dist/chrome...');
+execFileSync(process.execPath, [path.join(ROOT, 'scripts/build.mjs'), 'chrome'], { cwd: ROOT, stdio: 'pipe' });
+
+const fixture = await startFixtureServer();
+let browser;
+try {
+  browser = await launchBrowser();
+  const { cdp } = browser;
+  const exceptions = [];
+
+  cdp.on('Runtime.exceptionThrown', (params, sid) => {
+    exceptions.push({ sid, text: params.exceptionDetails?.exception?.description || params.exceptionDetails?.text });
+  });
+
+  // Load unpacked extension via CDP Extensions.loadUnpacked
+  const { id: extensionId } = await cdp.send('Extensions.loadUnpacked', { path: DIST_CHROME });
+  assert.ok(extensionId, 'Failed to load unpacked extension');
+  console.log(`Loaded BrowserPilot (${extensionId}) in ${path.basename(browser.browserBin)} (${HEADED ? 'headed' : 'headless'})`);
+
+  // Wait for background service worker target & attach to watch for SW errors
+  const swTarget = await waitFor(
+    async () => {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      return targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(extensionId));
+    },
+    { label: 'extension service worker target' },
+  );
+  const { sessionId: swSession } = await cdp.send('Target.attachToTarget', {
+    targetId: swTarget.targetId,
+    flatten: true,
+  });
+  await cdp.send('Runtime.enable', {}, swSession);
+
+  // Navigate the existing normal-window tab to our live fixture page
+  const { targetInfos: initialTargets } = await cdp.send('Target.getTargets');
+  const pageTarget = initialTargets.find((t) => t.type === 'page');
+  assert.ok(pageTarget, 'No initial normal browser tab found');
+  const { sessionId: pageSession } = await cdp.send('Target.attachToTarget', {
+    targetId: pageTarget.targetId,
+    flatten: true,
+  });
+  await cdp.send('Page.enable', {}, pageSession);
+  await cdp.send('Runtime.enable', {}, pageSession);
+  await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
+  await waitFor(
+    () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'BrowserPilot Live Fixture'`),
+    { label: 'fixture page load' },
+  );
+
+  // Open sidepanel.html in its own popup window (via service worker chrome.windows.create,
+  // matching BrowserPilot's companion popup architecture so the fixture tab stays active in its normal window)
+  const panelUrl = `chrome-extension://${extensionId}/sidepanel.html`;
+  await cdp.eval(
+    swSession,
+    `chrome.windows.create({ url: ${JSON.stringify(panelUrl)}, type: 'popup', width: 440, height: 760 })`,
+  );
+
+  const panelTarget = await waitFor(
+    async () => {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      return targetInfos.find((t) => t.type === 'page' && t.url === panelUrl);
+    },
+    { label: 'sidepanel.html popup target' },
+  );
+  const { sessionId: panelSession } = await cdp.send('Target.attachToTarget', {
+    targetId: panelTarget.targetId,
+    flatten: true,
+  });
+  await cdp.send('Page.enable', {}, panelSession);
+  await cdp.send('Runtime.enable', {}, panelSession);
+  await waitFor(() => cdp.eval(panelSession, `document.readyState === 'complete' && !!document.getElementById('prompt-input')`), {
+    label: 'sidepanel DOM ready',
+  });
+
+  // TEST 1: Settings configuration & persistence across reload
+  await test('Live Chrome: settings save & chrome.storage.local persistence across reload', async () => {
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('toggle-settings').click();
+        const sel = document.getElementById('provider-select');
+        sel.value = 'custom';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        document.getElementById('model-input').value = 'mock-live-model';
+        document.getElementById('baseurl-input').value = ${JSON.stringify(fixture.baseUrl + '/v1/chat/completions')};
+        document.getElementById('apikey-input').value = '';
+        document.getElementById('save-settings').click();
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('provider-summary').textContent.includes('mock-live-model')`),
+      { label: 'provider summary update' },
+    );
+
+    // Reload sidepanel.html and verify persisted state
+    await cdp.send('Page.reload', {}, panelSession);
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `document.readyState === 'complete' && document.getElementById('provider-summary')?.textContent.includes('mock-live-model')`,
+        ),
+      { label: 'reloaded sidepanel persisted config' },
+    );
+  });
+
+  // TEST 2: Full E2E autonomous run on live rendered DOM
+  await test('Live Chrome: E2E run (Shadow DOM, password redaction, invisible reCAPTCHA, overlay, extract, navigate)', async () => {
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        const input = document.getElementById('prompt-input');
+        input.value = '[E2E] Fill form, click shadow button, extract items, and open checkout';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    // Wait for completion text in chat log
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('E2E_SUCCESS')`),
+      { timeoutMs: 15000, label: 'E2E_SUCCESS in chat log' },
+    );
+
+    // Verify password redaction & invisible reCAPTCHA non-blocking from real Chrome page context
+    assert.ok(fixture.state.lastPageContext, 'Expected captured live page context');
+    assert.ok(
+      !JSON.stringify(fixture.state.lastPageContext).includes('live-secret-password-99'),
+      'Plaintext password leaked in live Chrome get_page_context!',
+    );
+    const pwItem = fixture.state.lastPageContext.elements.find((e) => e.name === 'user_password');
+    assert.equal(pwItem?.value, '[REDACTED]', 'Password field must be [REDACTED]');
+    assert.notEqual(
+      fixture.state.lastPageContext.humanVerificationRequired,
+      true,
+      'data-size="invisible" button must not trigger false-positive HITL in live Chrome',
+    );
+    assert.ok(
+      fixture.state.lastPageContext.elements.some((e) => e.text === 'Shadow Action'),
+      'Open Shadow DOM button must be indexed in live Chrome',
+    );
+
+    // Verify real DOM mutations happened before navigation
+    const mutTexts = (fixture.state.lastMutationCheck?.items || []).map((i) => i.text);
+    assert.ok(mutTexts.includes('Applied:Ada Lovelace:pro'), `Expected form submit mutation, got: ${JSON.stringify(mutTexts)}`);
+    assert.ok(mutTexts.includes('Shadow Clicked'), `Expected Shadow DOM button click mutation, got: ${JSON.stringify(mutTexts)}`);
+
+    // Verify extract_data excluded BrowserPilot's live overlay UI
+    assert.ok(fixture.state.lastExtractResult?.ok, 'extract_data should succeed');
+    const extractedTexts = fixture.state.lastExtractResult.items.map((i) => i.text).join('\n');
+    assert.ok(extractedTexts.includes('Alpha Item'), 'Expected real page item in extract_data');
+    assert.ok(!extractedTexts.includes('BrowserPilot'), 'Live overlay UI leaked into extract_data!');
+
+    // Verify real navigation to /checkout completed
+    const finalPageState = await cdp.eval(
+      pageSession,
+      `({ url: location.href, title: document.title, hasOverlay: !!document.getElementById('browserpilot-overlay-host') })`,
+    );
+    assert.equal(finalPageState.url, fixture.baseUrl + '/checkout', 'Tab did not navigate to /checkout');
+    assert.equal(finalPageState.title, 'Checkout Complete');
+    assert.equal(finalPageState.hasOverlay, false, 'Operating overlay was not cleaned up after run finished');
+  });
+
+  // TEST 3: Live cross-origin host:port navigation HITL gate
+  await test('Live Chrome: cross-origin host:port navigation pauses with HITL banner & Deny blocks it', async () => {
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[CROSS_ORIGIN] Check destination';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    // Wait for HITL banner to become visible
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `!document.getElementById('hitl-banner').classList.contains('hidden') && document.getElementById('hitl-title').textContent.includes('Cross-Origin')`,
+        ),
+      { label: 'cross-origin HITL banner' },
+    );
+
+    // Click Deny
+    await cdp.eval(panelSession, `document.getElementById('hitl-cancel-btn').click()`);
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('CROSS_ORIGIN_HANDLED')`),
+      { label: 'cross-origin denial completion' },
+    );
+
+    const urlAfterDeny = await cdp.eval(pageSession, `location.href`);
+    assert.equal(urlAfterDeny, fixture.baseUrl + '/checkout', 'Denied cross-origin navigation must not navigate tab');
+  });
+
+  // TEST 4: Live in-page Shadow DOM HUD Stop button aborts run & removes overlay
+  await test('Live Chrome: in-page Shadow DOM HUD Stop button aborts run & removes overlay', async () => {
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[ABORT] Run slow wait';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    // Wait for #browserpilot-overlay-host with data-browserpilot-ignore="true" & Shadow DOM Stop button
+    await waitFor(
+      () =>
+        cdp.eval(
+          pageSession,
+          `(() => {
+            const host = document.getElementById('browserpilot-overlay-host');
+            if (!host || host.getAttribute('data-browserpilot-ignore') !== 'true') return false;
+            return !!host.shadowRoot?.querySelector('button');
+          })()`,
+        ),
+      { label: 'live Shadow DOM operating overlay + Stop button' },
+    );
+
+    // Click the real in-page HUD Stop button inside Shadow DOM
+    await cdp.eval(
+      pageSession,
+      `document.getElementById('browserpilot-overlay-host').shadowRoot.querySelector('button').click()`,
+    );
+
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('Stopped by user.')`),
+      { label: 'Stopped by user. after HUD Stop click' },
+    );
+    const overlayGone = await cdp.eval(pageSession, `!document.getElementById('browserpilot-overlay-host')`);
+    assert.equal(overlayGone, true, 'Operating overlay must be removed after Stop');
+  });
+
+  // TEST 5: Live visible CAPTCHA fixture HITL guardrail
+  await test('Live Chrome: visible CAPTCHA page pauses with HITL banner & cancels cleanly', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/captcha-fixture' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'Security Check'`),
+      { label: 'captcha fixture load' },
+    );
+
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[CAPTCHA] Inspect page';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `!document.getElementById('hitl-banner').classList.contains('hidden') && document.getElementById('hitl-title').textContent.includes('Human Verification')`,
+        ),
+      { label: 'CAPTCHA HITL banner' },
+    );
+
+    await cdp.eval(panelSession, `document.getElementById('hitl-cancel-btn').click()`);
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('hitl-banner').classList.contains('hidden') && !document.getElementById('send-btn').disabled`),
+      { label: 'CAPTCHA HITL cancel cleanup' },
+    );
+  });
+
+  // TEST 6: Tab pinning + closing panel clears overlay via port.onDisconnect
+  await test('Live Chrome: closing panel mid-run clears pinned tab overlay via port.onDisconnect', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'BrowserPilot Live Fixture'`),
+      { label: 'home reload for disconnect test' },
+    );
+
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[ABORT] Keep running while panel closes';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    // Wait for overlay to appear on pinned tab
+    await waitFor(
+      () => cdp.eval(pageSession, `!!document.getElementById('browserpilot-overlay-host')`),
+      { label: 'overlay active before panel close' },
+    );
+
+    // Close the sidepanel popup window directly; background.js port.onDisconnect must clean up the overlay
+    await cdp.send('Target.closeTarget', { targetId: panelTarget.targetId });
+    await waitFor(
+      () => cdp.eval(pageSession, `!document.getElementById('browserpilot-overlay-host')`),
+      { label: 'overlay cleared after panel close' },
+    );
+  });
+
+  // TEST 7: Zero uncaught exceptions across SW, side panel, and webpage
+  await test('Live Chrome: zero uncaught exceptions across service worker, side panel, and webpage', async () => {
+    assert.deepEqual(exceptions, [], `Uncaught browser exceptions detected: ${JSON.stringify(exceptions)}`);
+  });
+} finally {
+  browser?.cleanup();
+  fixture.server.close();
+}
+
+const failed = results.filter((r) => !r.ok).length;
+console.log(`\nLive browser summary: ${results.length - failed}/${results.length} checks passed.`);
+if (failed > 0) process.exit(1);
