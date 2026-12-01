@@ -1,6 +1,6 @@
 # BrowserPilot — Autonomous Browser Agent (Cross-Browser WebExtension, Manifest V3)
 
-**BrowserPilot** is a model-agnostic autonomous browser agent built into your browser's sidebar (or companion popup window where sidebars aren't supported). It inspects the active tab's DOM and performs multi-step web actions—clicking, typing, selecting options, scrolling, navigating, waiting, and extracting structured data—through a tool-calling loop powered by your choice of cloud or local LLM.
+**BrowserPilot** is a model-agnostic autonomous browser agent built into your browser's sidebar (or companion popup window where sidebars aren't supported). It inspects the active tab's DOM and performs multi-step web actions—clicking, typing, selecting options, scrolling, navigating, waiting, extracting structured data, and coordinating across multiple tabs in the same window—through a tool-calling loop powered by your choice of cloud or local LLM.
 
 Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or external runtime dependencies). Works on **Chrome, Edge, Brave, Arc, Opera, Vivaldi, Firefox, and Safari**.
 
@@ -14,10 +14,11 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or exte
 
 ## Features
 
-- **Side Panel Chat & Step Trace:** Run prompts against a pinned browser tab while watching each tool call execute live in the chat log.
+- **Side Panel Chat & Step Trace:** Run prompts against a pinned browser tab (and any tabs opened or approved during the run) while watching each tool call execute live in the chat log.
+- **Multi-Tab Workflows with Guardrails:** List normal web tabs in the current window, open background research tabs (up to 8 agent-owned tabs per run), switch between tabs, and close agent-owned tabs—while requiring explicit Human-in-the-Loop (HITL) approval before reading or acting in user-opened tabs or opening cross-origin URLs, and never allowing the agent to close your root or user-opened tabs.
 - **Model-Agnostic Runtime:** Works with Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, LM Studio, or any custom OpenAI-compatible chat completions endpoint.
 - **DOM Context Indexing:** Captures the page URL, title, scroll position, visible text preview (up to 4,500 chars), and up to 120 visible interactive elements tagged with `data-browserpilot-id` (`e1`–`e120`), while redacting password field values.
-- **In-Page Operating Overlay:** Displays a blue viewport border, virtual cursor, element highlights, and a bottom HUD with an immediate **Stop** button to abort execution at any time (and cleans up automatically if the side panel closes).
+- **In-Page Operating Overlay:** Displays a blue viewport border, virtual cursor, element highlights, and a bottom HUD with an immediate **Stop** button to abort execution at any time (and cleans up automatically across all pinned tabs if the run ends or the side panel closes).
 - **Human-in-the-Loop CAPTCHA Handling:** Automatically detects visible CAPTCHA/human-verification gates (or attempts to interact with CAPTCHA controls), pauses the agent without trying to solve or bypass them, and lets you complete the check manually before clicking **Resume**.
 - **Framework-Friendly Interactions:** Uses native property setters (`setNativeValue`) and dispatches pointer, mouse, `input`, `change`, and keyboard events so modern web apps (e.g., React/Vue) register updates.
 - **Local-First Settings:** Per-provider configuration and API keys are stored strictly locally in `storage.local` (`browserpilotConfig`).
@@ -96,30 +97,34 @@ Local servers must allow requests from browser extension origins (`chrome-extens
 
 ## How It Works
 
-1. **Panel Runtime (`sidepanel.js`):** Pins the active web tab for the duration of a run, connects a lifecycle port (`browserpilot-panel`) so closing the panel cleans up the page overlay, and sends your prompt, system instructions, and tool declarations to the configured LLM inside an `AbortController`-managed loop.
-2. **Background Script (`background.js`):** Validates senders, tracks the last-focused normal window, handles validated `http://`/`https://` `navigate_tab` calls via `ext.tabs.update` + `tabs.onUpdated` load completion, injects `content.js` on demand via `ext.scripting.executeScript`, and routes DOM actions to the pinned tab.
+1. **Panel Runtime (`sidepanel.js`):** Pins the active web tab (`rootTabId`) at run start, tracks multi-tab run state (`targetTabId`, `ownedTabIds`, `allowedTabIds`), connects a lifecycle port (`browserpilot-panel`) sending `BROWSERPILOT_PIN_TABS` so closing the panel cleans up overlays on every pinned tab, and sends your prompt, system instructions, and tool declarations to the configured LLM inside an `AbortController`-managed loop.
+2. **Background Script (`background.js`):** Validates senders, tracks the last-focused normal window, handles validated `http://`/`https://` `navigate_tab` and multi-tab tools (`list_tabs`, `open_tab`, `switch_tab`, `close_tab`) using `runContext`, injects `content.js` on demand via `ext.scripting.executeScript`, and routes DOM actions to the current target tab.
 3. **Content Script (`content.js`):** Indexes visible elements (excluding CAPTCHA widgets and BrowserPilot's own overlay), detects visible verification gates (`humanVerificationRequired`) and blocks CAPTCHA-targeted actions (`humanRequired`), executes DOM actions, renders the isolated operating overlay (`data-browserpilot-ignore="true"`), and sends `BROWSERPILOT_USER_ABORT` if you click **Stop** in the page HUD.
 
-### Human-in-the-Loop Verification (CAPTCHAs)
+### Human-in-the-Loop Verification & Safety Gates
 
-BrowserPilot **does not solve or bypass CAPTCHAs**. Instead, when it encounters a visible verification widget (such as reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha, GeeTest, or a browser verification challenge) or an action targeting a CAPTCHA control:
+BrowserPilot pauses and asks for your explicit confirmation in the side panel (`#hitl-banner`) in three situations:
 
-1. Execution pauses automatically and displays a **Human Verification Required** banner in the extension panel.
-2. Complete the verification directly inside the active browser tab (the operating border uses `pointer-events: none` so your clicks pass through normally).
-3. Click **Resume** in the banner to re-inspect the unlocked page and continue the task, or **Cancel** to stop the run.
+- **CAPTCHAs & Anti-Bot Gates:** BrowserPilot **does not solve or bypass CAPTCHAs**. When it encounters a visible verification widget (such as reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha, GeeTest, or a browser verification challenge) or an action targeting a CAPTCHA control, execution pauses with a **Human Verification Required** banner. Complete the check directly in the tab (the operating border uses `pointer-events: none`) and click **Resume**, or **Cancel** to stop.
+- **Cross-Origin Navigation & Tab Opening:** Navigating (`navigate_tab`) or opening a tab (`open_tab`) to a different origin than the current page pauses for confirmation unless you approve it.
+- **Switching to User-Opened Tabs:** Calling `switch_tab` on a tab that is neither the root tab nor an agent-opened tab pauses and asks for your approval (`Allow` / `Deny`) before the agent can read or act in that tab. Agent-owned tabs are never auto-closed at run end, and `close_tab` can only close tabs opened by the agent during the current run.
 
 ### Agent Tools
 
 | Tool | Parameters | Description |
 | --- | --- | --- |
-| `get_page_context` | `includeText` *(optional)* | Inspects the active tab URL, title, scroll metrics, visible text, and indexed interactive elements (`e1`–`e120`). |
+| `get_page_context` | `includeText` *(optional)* | Inspects the current target tab URL, title, scroll metrics, visible text, and indexed interactive elements (`e1`–`e120`). |
 | `click_element` | `agentId` or `selector` *(at least one required)* | Scrolls to, highlights, and clicks an element by `agentId` or CSS `selector`. |
 | `type_text` | `agentId`, `text`, `append` *(optional)*, `pressEnter` *(optional)* | Focuses an input, textarea, or `contenteditable` element, sets or appends its value, and optionally submits with Enter. |
 | `select_option` | `agentId`, `value` | Selects an option inside a `<select>` element by matching option value or visible text. |
 | `scroll_page` | `direction` (`up`\|`down`\|`top`\|`bottom`), `amount` *(optional px)*, `agentId` *(optional)* | Scrolls the page (or a scrollable container) in a direction, or scrolls directly to a target `agentId`. |
-| `navigate_tab` | `url` | Validates and navigates the pinned browser tab to an `http://` or `https://` URL (resolving relative URLs against the current page) and waits for load completion. |
+| `navigate_tab` | `url` | Validates and navigates the current target tab to an `http://` or `https://` URL (resolving relative URLs against the current page) and waits for load completion. |
 | `extract_data` | `selector`, `limit` *(optional, 1–100, default 25)* | Extracts tag names and text from elements matching a CSS `selector` (excluding BrowserPilot overlays and CAPTCHA widgets). |
 | `wait_briefly` | `ms` *(optional, 100–2000ms)* | Pauses briefly to allow dynamic UI updates or animations to settle before inspecting the page again. |
+| `list_tabs` | *(none)* | Lists up to 30 normal web tabs in the root tab's window (excluding restricted browser/extension URLs), with `isTarget`, `agentOwned`, and `allowed` flags. |
+| `open_tab` | `url`, `focus` *(optional, default `false`)* | Opens a validated `http://`/`https://` URL in a new tab in the root window (max 8 agent-owned tabs per run), waits for load, and sets it as the target tab. Applies cross-origin HITL confirmation. |
+| `switch_tab` | `tabId`, `focus` *(optional, default `false`)* | Switches the agent's target tab to another normal web tab in the same window and moves the operating overlay. Requires HITL approval before switching to any non-allowed user tab. |
+| `close_tab` | `tabId` | Closes an agent-owned tab opened during the current run (root and user tabs are rejected). If the closed tab was the target, resets the target to the root tab. |
 
 ---
 

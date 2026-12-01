@@ -26,14 +26,17 @@ Shared instructions and project reference for AI coding agents (Claude, Codex, G
 ## Architecture & Message Protocol
 
 1. **User prompt -> Agent loop (`sidepanel.js`):**
+   - Run state lives in `sidepanel.js` (MV3 background workers are ephemeral and must NOT be the source of truth): `rootTabId` (tab pinned at run start), `targetTabId` (tab all DOM tools act on; starts as `rootTabId` and changes via `open_tab`/`switch_tab`), `ownedTabIds` (tabs opened by the agent via `open_tab`), and `allowedTabIds` (`rootTabId` + `ownedTabIds` + any tab explicitly approved by the user via HITL in `switch_tab`).
    - `runAgent(promptText)` sends `SYSTEM_PROMPT`, conversation history, and `TOOLS` to the selected LLM provider inside an `AbortController`-managed loop.
-   - Each tool call invokes `execTabTool(name, args)` -> sends `BROWSERPILOT_EXEC_TOOL` to `background.js`.
+   - Each tool call invokes `execTabTool(name, args)` -> sends `BROWSERPILOT_EXEC_TOOL` with `tabId` (current target) and `runContext: { rootTabId, targetTabId, ownedTabIds, allowedTabIds }` to `background.js`.
+   - The `browserpilot-panel` port posts `{ type: 'BROWSERPILOT_PIN_TABS', tabIds }` (full replacement set of pinned tabs = root + owned + allowed) whenever the set changes. On run end (finally/abort/error), `sidepanel.js` clears overlays on every tab in `allowedTabIds` without auto-closing agent-owned tabs.
 2. **Service worker routing (`background.js`):**
-   - `BROWSERPILOT_SET_OPERATING`: injects `content.js` if needed and sends `BROWSERPILOT_OPERATING_UI` (`active`, `actionText`) to the active tab.
-   - `BROWSERPILOT_EXEC_TOOL`: handles `navigate_tab` directly (updating the active tab URL and waiting 1200ms); forwards all other tools as `BROWSERPILOT_DOM_ACTION` to `content.js`.
+   - `BROWSERPILOT_SET_OPERATING`: injects `content.js` if needed and sends `BROWSERPILOT_OPERATING_UI` (`active`, `actionText`) to the specified tab.
+   - `BROWSERPILOT_PIN_TABS` (and legacy `BROWSERPILOT_PIN_TAB`) on the `browserpilot-panel` port: tracks all pinned tabs for the panel and sends `BROWSERPILOT_OPERATING_UI { active: false }` to every pinned tab on `port.onDisconnect`.
+   - `BROWSERPILOT_EXEC_TOOL`: handles `navigate_tab`, `list_tabs`, `open_tab`, `switch_tab`, and `close_tab` directly (validating against `runContext` and same-window scope); forwards all DOM tools as `BROWSERPILOT_DOM_ACTION` to `content.js`. If a target tab was closed by the user mid-run, returns `{ ok: false, tabClosed: true, error: 'Target tab was closed.' }` so the panel resets `targetTabId = rootTabId` (or ends the run if `rootTabId` is gone too).
 3. **DOM execution & abort (`content.js`):**
    - `BROWSERPILOT_PING`: readiness check for `ensureContentScript`.
-   - `BROWSERPILOT_OPERATING_UI`: toggles `#browserpilot-operating-frame`, `#browserpilot-operating-hud`, and `#browserpilot-virtual-cursor`.
+   - `BROWSERPILOT_OPERATING_UI`: toggles `#browserpilot-overlay-host` (Shadow DOM operating frame, HUD, and virtual cursor).
    - `BROWSERPILOT_DOM_ACTION`: runs `executeAction(toolName, args)` and returns `{ ok, ... }` or `{ ok: false, error }`.
    - Clicking the in-page HUD `Stop` button sends `BROWSERPILOT_USER_ABORT` to abort `abortController` in `sidepanel.js`.
 
@@ -43,16 +46,23 @@ Defined in `TOOLS` (`sidepanel.js`) and implemented across `background.js` and `
 
 - `get_page_context({ includeText })` -> `content.js` (`capturePageContext`, max 120 visible interactive elements, up to 4500 chars of `document.body.innerText`)
 - `click_element({ agentId, selector })` -> `content.js`
-- `type_text({ agentId, text, pressEnter })` -> `content.js` (also supports `append` in `executeAction` and `contenteditable` elements)
+- `type_text({ agentId, text, append, pressEnter })` -> `content.js` (supports `contenteditable` elements)
 - `select_option({ agentId, value })` -> `content.js`
-- `scroll_page({ direction, agentId })` -> `content.js` (also supports `amount` in `executeAction`)
-- `navigate_tab({ url })` -> `background.js`
-- `extract_data({ selector })` -> `content.js` (supports optional `limit` defaulting to 25)
-- `wait_briefly({ ms })` -> implemented in `content.js` (`100`–`2000`ms), not currently declared in `TOOLS` in `sidepanel.js`
+- `scroll_page({ direction, amount, agentId })` -> `content.js`
+- `navigate_tab({ url })` -> `background.js` (validated `http://`/`https://` URL, cross-origin HITL in `sidepanel.js`, waits for load)
+- `extract_data({ selector, limit })` -> `content.js` (default `limit` 25, max 100)
+- `wait_briefly({ ms })` -> `content.js` (`100`–`2000`ms)
+- `list_tabs({})` -> `background.js` (same window as `rootTabId`, normal web tabs only, max 30 tabs, title <= 120 chars, URL <= 300 chars)
+- `open_tab({ url, focus })` -> `background.js` (same `resolveNavigationUrl()` + cross-origin HITL as `navigate_tab`, `active: focus === true` defaulting to `false`, max 8 agent-owned open tabs per run, waits for load)
+- `switch_tab({ tabId, focus })` -> `background.js` + `sidepanel.js` (same-window normal web tab; HITL approval in `#hitl-banner` required before switching to non-allowed user tabs; moves operating overlay to new target)
+- `close_tab({ tabId })` -> `background.js` (only tabs in `ownedTabIds` may be closed; root and user tabs rejected; resets target to `rootTabId` if closing current target)
 
 ## Development & Testing
 
-There is currently **no linter or automated test suite** in this repository (`scripts/build.mjs` only generates browser-specific `dist/` bundles using Node's built-in `fs`/`path`).
+Zero-dependency verification and live Chrome E2E suites live under `.agents/skills/local-testing/scripts/`:
+
+- **Static, build & VM suite:** `node .agents/skills/local-testing/scripts/verify-extension.mjs`
+- **Live Chrome E2E suite:** `node .agents/skills/local-testing/scripts/live-browser-test.mjs` (pass `--headed` to watch, `--screenshots` to capture multi-tab PNGs)
 
 - **Load / Reload locally:**
   - **Chrome / Chromium:** Load repo root (or `dist/chrome/`) via `chrome://extensions` -> **Developer mode** -> **Load unpacked**.
@@ -76,5 +86,6 @@ There is currently **no linter or automated test suite** in this repository (`sc
 - **Mark overlay DOM nodes as ignored:** Every element injected into host pages by `content.js` must carry `data-browserpilot-ignore="true"` so `capturePageContext` does not index BrowserPilot's own UI.
 - **Framework-safe DOM input:** Use `setNativeValue` and dispatch `input` / `change` events when modifying form controls in `content.js` so React/Vue/controlled inputs pick up changes.
 - **Human-in-the-loop CAPTCHA guardrails:** Never automate, solve, click, or bypass CAPTCHAs or anti-bot gates. `content.js` (`detectHumanVerification`, `isCaptchaElement`) must continue blocking CAPTCHA-targeted actions with `{ ok: false, humanRequired: true }` and flagging visible verification pages with `humanVerificationRequired: true` so `executeToolWithHITL` in `sidepanel.js` pauses for manual user completion.
+- **Multi-tab safety guardrails:** Scope `list_tabs`/`switch_tab`/`open_tab` to the root tab's window and normal `http://`/`https://` web URLs only (excluding `chrome://`, `about:`, `edge://`, `brave://`, `view-source:`, `devtools:`, and `*-extension://`). Cap `list_tabs` at 30 tabs and agent-owned open tabs at 8 per run. Require HITL confirmation in `#hitl-banner` before switching to any non-allowed user tab (`switch_tab`) or opening/navigating to a cross-origin URL (`open_tab`/`navigate_tab`). Only allow `close_tab` on tabs in `ownedTabIds` (never close the root tab or user tabs), and never auto-close agent-owned tabs when a run finishes.
 - **Restricted pages:** `chrome://`, `about:`, and extension-restricted pages cannot be scripted; preserve graceful error responses in `background.js` rather than throwing unhandled rejections.
 - **Secrets:** Never hardcode or commit API keys. User API keys remain strictly local in `storage.local` (`browserpilotConfig`).

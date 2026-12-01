@@ -14,8 +14,17 @@ const BARE_HOST_RE =
   /^(?:localhost|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})(?:[/?#].*)?$/i;
 const LOCALHOST_PREFIX_RE = /^(?:localhost|127\.0\.0\.1)(?::\d+)?(?:[/?#]|$)/i;
 
+const MAX_LISTED_TABS = 30;
+const MAX_TAB_TITLE_LEN = 120;
+const MAX_TAB_URL_LEN = 300;
+const MAX_AGENT_OWNED_TABS = 8;
+
 let lastFocusedNormalWindowId = null;
 let companionOpenPromise = null;
+
+function isValidTabId(tabId) {
+  return typeof tabId === 'number' && Number.isInteger(tabId) && tabId >= 0;
+}
 
 function isExtensionPage(url) {
   return EXTENSION_URL_RE.test(url || '');
@@ -24,6 +33,44 @@ function isExtensionPage(url) {
 function isRestrictedBrowserPage(url) {
   if (!url) return true;
   return RESTRICTED_URL_RE.test(url);
+}
+
+function isNormalWebUrl(url) {
+  if (!url || isRestrictedBrowserPage(url)) return false;
+  return /^https?:\/\//i.test(url);
+}
+
+function truncateText(value, maxLen) {
+  const str = String(value || '');
+  return str.length > maxLen ? str.slice(0, maxLen) : str;
+}
+
+function normalizeRunContext(runContext, fallbackTabId) {
+  const ctx = runContext && typeof runContext === 'object' ? runContext : {};
+  const fallback = isValidTabId(fallbackTabId) ? fallbackTabId : null;
+  const rootTabId = isValidTabId(ctx.rootTabId) ? ctx.rootTabId : fallback;
+  const targetTabId = isValidTabId(ctx.targetTabId) ? ctx.targetTabId : fallback ?? rootTabId;
+
+  const ownedTabIds = new Set();
+  if (Array.isArray(ctx.ownedTabIds)) {
+    for (const id of ctx.ownedTabIds) {
+      if (isValidTabId(id)) ownedTabIds.add(id);
+    }
+  }
+
+  const allowedTabIds = new Set();
+  if (Array.isArray(ctx.allowedTabIds)) {
+    for (const id of ctx.allowedTabIds) {
+      if (isValidTabId(id)) allowedTabIds.add(id);
+    }
+  }
+
+  return { rootTabId, targetTabId, ownedTabIds, allowedTabIds };
+}
+
+function isTabClosedError(err) {
+  const msg = String(err?.message || err || '');
+  return /no tab with id|invalid tab id|tab was closed/i.test(msg);
 }
 
 function stripUrlParams(url) {
@@ -173,17 +220,17 @@ async function getActiveTab() {
 
 async function resolveTargetTab(tabId) {
   if (tabId != null) {
-    if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0) {
+    if (!isValidTabId(tabId)) {
       return { tab: null, error: 'Invalid target tab ID.' };
     }
     let tab = null;
     try {
       tab = await ext.tabs.get(tabId);
     } catch {
-      return { tab: null, error: 'Pinned target tab is no longer open.' };
+      return { tab: null, tabClosed: true, error: 'Target tab was closed.' };
     }
     if (!tab || tab.id == null) {
-      return { tab: null, error: 'Pinned target tab is no longer open.' };
+      return { tab: null, tabClosed: true, error: 'Target tab was closed.' };
     }
     const url = tab.url || tab.pendingUrl || '';
     if (isExtensionPage(url)) {
@@ -327,6 +374,29 @@ async function waitForTabLoad(tabId, timeoutMs = 10000, triggerNavigation = null
       timerId = setTimeout(() => {
         finish({ completed: false, removed: false, timedOut: true });
       }, timeoutMs);
+
+      if (typeof triggerNavigation !== 'function' && ext.tabs?.get) {
+        Promise.resolve(ext.tabs.get(tabId))
+          .then((current) => {
+            if (!current || current.id == null) {
+              finish({ completed: false, removed: true, timedOut: false });
+              return;
+            }
+            const currentUrl = current.url || '';
+            const hasPending = Boolean(current.pendingUrl && current.pendingUrl !== currentUrl);
+            if (
+              current.status === 'complete' &&
+              !hasPending &&
+              currentUrl &&
+              currentUrl !== 'about:blank'
+            ) {
+              finish({ completed: true, removed: false, timedOut: false });
+            }
+          })
+          .catch(() => {
+            finish({ completed: false, removed: true, timedOut: false });
+          });
+      }
     });
 
     if (typeof triggerNavigation === 'function') {
@@ -366,7 +436,7 @@ async function navigateAndWait(tabId, targetUrl, currentUrl, timeoutMs = 10000) 
 }
 
 function clearOperatingOverlayQuietly(tabId) {
-  if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0) return;
+  if (!isValidTabId(tabId)) return;
   try {
     Promise.resolve(
       ext.tabs.sendMessage(tabId, {
@@ -380,7 +450,237 @@ function clearOperatingOverlayQuietly(tabId) {
   }
 }
 
-// Panel port lifecycle: clear the operating overlay automatically if the panel closes mid-run
+async function resolveScopeRootTab(runCtx) {
+  const { tab, tabClosed, error } = await resolveTargetTab(runCtx.rootTabId);
+  if (!tab) {
+    return {
+      tab: null,
+      ...(tabClosed ? { tabClosed: true } : {}),
+      error: error || 'Target tab was closed.',
+    };
+  }
+  return { tab, error: null };
+}
+
+async function handleListTabs(runCtx) {
+  const rootResult = await resolveScopeRootTab(runCtx);
+  if (!rootResult.tab) {
+    return {
+      ok: false,
+      ...(rootResult.tabClosed ? { tabClosed: true } : {}),
+      error: rootResult.error,
+    };
+  }
+
+  const rootTab = rootResult.tab;
+  const queryFilter =
+    rootTab.windowId != null ? { windowId: rootTab.windowId } : { currentWindow: true };
+  const rawTabs = await ext.tabs.query(queryFilter);
+  const currentTargetTabId = runCtx.targetTabId ?? rootTab.id;
+
+  const tabs = [];
+  if (Array.isArray(rawTabs)) {
+    for (const t of rawTabs) {
+      if (!t || !isValidTabId(t.id)) continue;
+      const url = t.url || t.pendingUrl || '';
+      if (!isNormalWebUrl(url)) continue;
+      tabs.push({
+        tabId: t.id,
+        title: truncateText(t.title || '', MAX_TAB_TITLE_LEN),
+        url: truncateText(url, MAX_TAB_URL_LEN),
+        active: Boolean(t.active),
+        isTarget: t.id === currentTargetTabId,
+        agentOwned: runCtx.ownedTabIds.has(t.id),
+        allowed:
+          t.id === rootTab.id || runCtx.ownedTabIds.has(t.id) || runCtx.allowedTabIds.has(t.id),
+      });
+      if (tabs.length >= MAX_LISTED_TABS) break;
+    }
+  }
+
+  return {
+    ok: true,
+    targetTabId: currentTargetTabId,
+    tabs,
+  };
+}
+
+async function handleOpenTab(args, runCtx) {
+  if (runCtx.ownedTabIds.size >= MAX_AGENT_OWNED_TABS) {
+    return {
+      ok: false,
+      error: `Maximum of ${MAX_AGENT_OWNED_TABS} agent-owned open tabs per run reached. Close an existing tab before opening a new one.`,
+    };
+  }
+
+  const rootResult = await resolveScopeRootTab(runCtx);
+  if (!rootResult.tab) {
+    return {
+      ok: false,
+      ...(rootResult.tabClosed ? { tabClosed: true } : {}),
+      error: rootResult.error,
+    };
+  }
+  const rootTab = rootResult.tab;
+
+  let targetTab = rootTab;
+  if (isValidTabId(runCtx.targetTabId) && runCtx.targetTabId !== rootTab.id) {
+    try {
+      const candidate = await ext.tabs.get(runCtx.targetTabId);
+      if (candidate && isValidTabId(candidate.id)) {
+        targetTab = candidate;
+      }
+    } catch {
+      // Fall back to rootTab if previous target tab was closed
+    }
+  }
+
+  const baseUrl = targetTab.url || targetTab.pendingUrl || rootTab.url || rootTab.pendingUrl || '';
+  const resolved = resolveNavigationUrl(args?.url, baseUrl);
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error };
+  }
+
+  const createProps = {
+    url: resolved.url,
+    active: args?.focus === true,
+  };
+  if (rootTab.windowId != null) {
+    createProps.windowId = rootTab.windowId;
+  }
+  const anchorTab = targetTab.windowId === rootTab.windowId ? targetTab : rootTab;
+  if (typeof anchorTab.index === 'number' && Number.isInteger(anchorTab.index) && anchorTab.index >= 0) {
+    createProps.index = anchorTab.index + 1;
+  }
+
+  const created = await ext.tabs.create(createProps);
+  if (!created || !isValidTabId(created.id)) {
+    return { ok: false, error: 'Failed to create new browser tab.' };
+  }
+
+  const loadOutcome = await waitForTabLoad(created.id, 10000);
+  if (loadOutcome.removed) {
+    return {
+      ok: false,
+      error: 'Opened tab was closed before it finished loading.',
+    };
+  }
+
+  let finalTab = created;
+  try {
+    const refreshed = await ext.tabs.get(created.id);
+    if (refreshed && isValidTabId(refreshed.id)) {
+      finalTab = refreshed;
+    }
+  } catch {
+    return {
+      ok: false,
+      error: 'Opened tab was closed before it finished loading.',
+    };
+  }
+
+  return {
+    ok: true,
+    tabId: finalTab.id,
+    url: finalTab.url || finalTab.pendingUrl || resolved.url,
+    title: finalTab.title || '',
+    ...(loadOutcome.timedOut ? { loadTimedOut: true } : {}),
+  };
+}
+
+async function handleSwitchTab(args, runCtx) {
+  const requestedTabId = args?.tabId;
+  if (!isValidTabId(requestedTabId)) {
+    return { ok: false, error: 'switch_tab requires a valid numeric tabId.' };
+  }
+
+  const rootResult = await resolveScopeRootTab(runCtx);
+  if (!rootResult.tab) {
+    return {
+      ok: false,
+      ...(rootResult.tabClosed ? { tabClosed: true } : {}),
+      error: rootResult.error,
+    };
+  }
+  const rootTab = rootResult.tab;
+
+  let targetTab = null;
+  try {
+    targetTab = await ext.tabs.get(requestedTabId);
+  } catch {
+    return {
+      ok: false,
+      ...(requestedTabId === runCtx.targetTabId ? { tabClosed: true } : {}),
+      error: `Tab ${requestedTabId} does not exist or was closed.`,
+    };
+  }
+  if (!targetTab || !isValidTabId(targetTab.id)) {
+    return {
+      ok: false,
+      ...(requestedTabId === runCtx.targetTabId ? { tabClosed: true } : {}),
+      error: `Tab ${requestedTabId} does not exist or was closed.`,
+    };
+  }
+
+  if (rootTab.windowId != null && targetTab.windowId !== rootTab.windowId) {
+    return { ok: false, error: 'Cannot switch to a tab in a different browser window.' };
+  }
+
+  const targetUrl = targetTab.url || targetTab.pendingUrl || '';
+  if (!isNormalWebUrl(targetUrl)) {
+    return { ok: false, error: 'Cannot switch to a restricted or non-web browser page.' };
+  }
+
+  if (args?.focus === true) {
+    await ext.tabs.update(targetTab.id, { active: true });
+  }
+
+  return {
+    ok: true,
+    tabId: targetTab.id,
+    url: targetUrl,
+    title: targetTab.title || '',
+  };
+}
+
+async function handleCloseTab(args, runCtx) {
+  const requestedTabId = args?.tabId;
+  if (!isValidTabId(requestedTabId)) {
+    return { ok: false, error: 'close_tab requires a valid numeric tabId.' };
+  }
+
+  if (requestedTabId === runCtx.rootTabId || !runCtx.ownedTabIds.has(requestedTabId)) {
+    return {
+      ok: false,
+      error: 'Only tabs opened by the agent during this run can be closed.',
+    };
+  }
+
+  clearOperatingOverlayQuietly(requestedTabId);
+
+  try {
+    await ext.tabs.remove(requestedTabId);
+  } catch (err) {
+    return {
+      ok: false,
+      ...(requestedTabId === runCtx.targetTabId && isTabClosedError(err)
+        ? { tabClosed: true }
+        : {}),
+      error: err?.message || `Unable to close tab ${requestedTabId}.`,
+    };
+  }
+
+  const nextTargetTabId =
+    requestedTabId === runCtx.targetTabId ? runCtx.rootTabId : runCtx.targetTabId;
+
+  return {
+    ok: true,
+    closedTabId: requestedTabId,
+    targetTabId: nextTargetTabId,
+  };
+}
+
+// Panel port lifecycle: clear operating overlays automatically if the panel closes mid-run
 if (ext.runtime?.onConnect) {
   ext.runtime.onConnect.addListener((port) => {
     if (port.name !== 'browserpilot-panel') return;
@@ -393,22 +693,36 @@ if (ext.runtime?.onConnect) {
       return;
     }
 
-    let pinnedTabId = null;
+    let pinnedTabIds = new Set();
 
     port.onMessage.addListener((msg) => {
-      if (msg?.type !== 'BROWSERPILOT_PIN_TAB') return;
-      if (msg.tabId == null) {
-        pinnedTabId = null;
-      } else if (typeof msg.tabId === 'number' && Number.isInteger(msg.tabId) && msg.tabId >= 0) {
-        pinnedTabId = msg.tabId;
+      if (msg?.type === 'BROWSERPILOT_PIN_TABS') {
+        pinnedTabIds = new Set();
+        if (Array.isArray(msg.tabIds)) {
+          for (const id of msg.tabIds) {
+            if (isValidTabId(id)) {
+              pinnedTabIds.add(id);
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg?.type === 'BROWSERPILOT_PIN_TAB') {
+        pinnedTabIds = new Set();
+        if (isValidTabId(msg.tabId)) {
+          pinnedTabIds.add(msg.tabId);
+        }
       }
     });
 
     port.onDisconnect.addListener(() => {
-      if (pinnedTabId !== null) {
-        const tabToClear = pinnedTabId;
-        pinnedTabId = null;
-        clearOperatingOverlayQuietly(tabToClear);
+      if (pinnedTabIds.size > 0) {
+        const tabsToClear = Array.from(pinnedTabIds);
+        pinnedTabIds.clear();
+        for (const tabId of tabsToClear) {
+          clearOperatingOverlayQuietly(tabId);
+        }
       }
     });
   });
@@ -458,9 +772,13 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (type === 'BROWSERPILOT_SET_OPERATING') {
     (async () => {
       try {
-        const { tab, error } = await resolveTargetTab(message.tabId);
+        const { tab, tabClosed, error } = await resolveTargetTab(message.tabId);
         if (!tab) {
-          sendResponse({ ok: false, error: error || 'No active web tab found.' });
+          sendResponse({
+            ok: false,
+            ...(tabClosed ? { tabClosed: true } : {}),
+            error: error || 'No active web tab found.',
+          });
           return;
         }
         const active = Boolean(message.active);
@@ -475,7 +793,13 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         });
         sendResponse({ ok: true });
       } catch (err) {
-        sendResponse({ ok: false, error: err?.message || 'Unable to update operating overlay.' });
+        sendResponse({
+          ok: false,
+          ...(isTabClosedError(err) ? { tabClosed: true } : {}),
+          error: isTabClosedError(err)
+            ? 'Target tab was closed.'
+            : err?.message || 'Unable to update operating overlay.',
+        });
       }
     })();
     return true;
@@ -484,16 +808,48 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (type === 'BROWSERPILOT_EXEC_TOOL') {
     (async () => {
       try {
-        const { tab, error } = await resolveTargetTab(message.tabId);
+        const toolName = message.toolName;
+        const args = message.args || {};
+
+        if (
+          toolName === 'list_tabs' ||
+          toolName === 'open_tab' ||
+          toolName === 'switch_tab' ||
+          toolName === 'close_tab'
+        ) {
+          const runCtx = normalizeRunContext(message.runContext, message.tabId);
+          if (toolName === 'list_tabs') {
+            sendResponse(await handleListTabs(runCtx));
+            return;
+          }
+          if (toolName === 'open_tab') {
+            sendResponse(await handleOpenTab(args, runCtx));
+            return;
+          }
+          if (toolName === 'switch_tab') {
+            sendResponse(await handleSwitchTab(args, runCtx));
+            return;
+          }
+          if (toolName === 'close_tab') {
+            sendResponse(await handleCloseTab(args, runCtx));
+            return;
+          }
+        }
+
+        const { tab, tabClosed, error } = await resolveTargetTab(message.tabId);
         if (!tab) {
-          sendResponse({ ok: false, error: error || 'No active web tab found.' });
+          sendResponse({
+            ok: false,
+            ...(tabClosed ? { tabClosed: true } : {}),
+            error: error || 'No active web tab found.',
+          });
           return;
         }
 
         const tabUrl = tab.url || tab.pendingUrl || '';
 
-        if (message.toolName === 'navigate_tab') {
-          const resolved = resolveNavigationUrl(message.args?.url, tabUrl);
+        if (toolName === 'navigate_tab') {
+          const resolved = resolveNavigationUrl(args?.url, tabUrl);
           if (!resolved.ok) {
             sendResponse({ ok: false, error: resolved.error });
             return;
@@ -501,7 +857,11 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
           const loadOutcome = await navigateAndWait(tab.id, resolved.url, tabUrl, 10000);
           if (loadOutcome.removed) {
-            sendResponse({ ok: false, error: 'Target tab was closed during navigation.' });
+            sendResponse({
+              ok: false,
+              tabClosed: true,
+              error: 'Target tab was closed.',
+            });
             return;
           }
 
@@ -516,15 +876,15 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         await ensureContentScript(tab.id, tabUrl);
 
         const mayTriggerNavigation =
-          message.toolName === 'click_element' ||
-          (message.toolName === 'type_text' && Boolean(message.args?.pressEnter));
+          toolName === 'click_element' ||
+          (toolName === 'type_text' && Boolean(args?.pressEnter));
 
         let result;
         try {
           result = await ext.tabs.sendMessage(tab.id, {
             type: 'BROWSERPILOT_DOM_ACTION',
-            toolName: message.toolName,
-            args: message.args || {},
+            toolName,
+            args,
           });
         } catch (sendErr) {
           if (mayTriggerNavigation && isNavigationPortClosedError(sendErr)) {
@@ -541,6 +901,14 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         sendResponse(result ?? { ok: false, error: 'No response from content script.' });
       } catch (err) {
+        if (isTabClosedError(err)) {
+          sendResponse({
+            ok: false,
+            tabClosed: true,
+            error: 'Target tab was closed.',
+          });
+          return;
+        }
         sendResponse({
           ok: false,
           error:
