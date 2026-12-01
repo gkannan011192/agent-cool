@@ -918,6 +918,56 @@ await check('sidepanel.js VM tests (smart DOM pruning across providers & token u
   assert.equal(JSON.parse(prunedOpenAIKeep1[5].content).pruned, true);
   assert.equal(JSON.parse(prunedOpenAIKeep1[7].content).elements.length, 2);
 
+  // Repeated fallback tool_call_id ('call_0') across mixed OpenAI turns must not corrupt other tools or skip pruning
+  const repeatedIdOpenAI = [
+    { role: 'user', content: 'Mixed tools with fallback call_0' },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'extract_data', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify({ ok: true, items: [{ text: 'keep-me' }] }) },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify(makePageCtx(1)) },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify(makePageCtx(2)) },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify(makePageCtx(3)) },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'click_element', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify({ ok: true, clicked: 'e31' }) },
+  ];
+  const prunedRepeatedOpenAI = api.pruneProviderMessages('openai', repeatedIdOpenAI);
+  assert.deepEqual(
+    JSON.parse(prunedRepeatedOpenAI[2].content),
+    { ok: true, items: [{ text: 'keep-me' }] },
+    'Repeated call_0 must not corrupt earlier extract_data result',
+  );
+  assert.equal(
+    JSON.parse(prunedRepeatedOpenAI[4].content).pruned,
+    true,
+    'Older get_page_context with repeated call_0 must still be pruned even when later click_element reuses call_0',
+  );
+  assert.equal(JSON.parse(prunedRepeatedOpenAI[6].content).elements.length, 2);
+  assert.equal(JSON.parse(prunedRepeatedOpenAI[8].content).elements.length, 2);
+  assert.deepEqual(JSON.parse(prunedRepeatedOpenAI[10].content), { ok: true, clicked: 'e31' });
+
+  // Repeated tool_use_id ('tu_0') across mixed Anthropic turns must not corrupt other tools or skip pruning
+  const repeatedIdAnthropic = [
+    { role: 'user', content: 'Mixed tools with repeated tu_0' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'extract_data', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify({ ok: true, items: ['a'] }) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify(makePageCtx(1)) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify(makePageCtx(2)) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify(makePageCtx(3)) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'click_element', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify({ ok: true, clicked: 'e31' }) }] },
+  ];
+  const prunedRepeatedAnthropic = api.pruneProviderMessages('anthropic', repeatedIdAnthropic);
+  assert.deepEqual(JSON.parse(prunedRepeatedAnthropic[2].content[0].content), { ok: true, items: ['a'] });
+  assert.equal(JSON.parse(prunedRepeatedAnthropic[4].content[0].content).pruned, true);
+  assert.equal(JSON.parse(prunedRepeatedAnthropic[6].content[0].content).elements.length, 2);
+  assert.equal(JSON.parse(prunedRepeatedAnthropic[8].content[0].content).elements.length, 2);
+  assert.deepEqual(JSON.parse(prunedRepeatedAnthropic[10].content[0].content), { ok: true, clicked: 'e31' });
+
   // --- (d) Token usage parsing, accumulation & DOM rendering ---
   const geminiUsage = api.extractTokenUsage('gemini', {
     usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 300, totalTokenCount: 1500 },
