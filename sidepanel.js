@@ -1467,35 +1467,35 @@ function pruneAnthropicMessages(messages, keepRecent = MAX_FULL_PAGE_CONTEXTS) {
   if (!Array.isArray(messages)) return messages;
   const keep = normalizeKeepRecent(keepRecent);
   const toolNameById = new Map();
-
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (msg?.role !== 'assistant' || !Array.isArray(msg.content)) continue;
-    for (let j = 0; j < msg.content.length; j++) {
-      const block = msg.content[j];
-      if (block?.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
-        toolNameById.set(block.id, block.name);
-      }
-    }
-  }
-
   const matches = [];
+
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg?.role !== 'user' || !Array.isArray(msg.content)) continue;
-    for (let j = 0; j < msg.content.length; j++) {
-      const block = msg.content[j];
-      if (block?.type !== 'tool_result' || block.is_error) continue;
-      if (toolNameById.get(block.tool_use_id) !== 'get_page_context') continue;
-      if (typeof block.content !== 'string') continue;
-      let parsed;
-      try {
-        parsed = JSON.parse(block.content);
-      } catch {
-        continue;
+    if (!msg || !Array.isArray(msg.content)) continue;
+    if (msg.role === 'assistant') {
+      for (let j = 0; j < msg.content.length; j++) {
+        const block = msg.content[j];
+        if (block?.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
+          toolNameById.set(block.id, block.name);
+        }
       }
-      if (parsed && typeof parsed === 'object' && parsed.ok !== false) {
-        matches.push({ msgIdx: i, blockIdx: j, parsed });
+      continue;
+    }
+    if (msg.role === 'user') {
+      for (let j = 0; j < msg.content.length; j++) {
+        const block = msg.content[j];
+        if (block?.type !== 'tool_result' || block.is_error) continue;
+        if (toolNameById.get(block.tool_use_id) !== 'get_page_context') continue;
+        if (typeof block.content !== 'string') continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(block.content);
+        } catch {
+          continue;
+        }
+        if (parsed && typeof parsed === 'object' && parsed.ok !== false) {
+          matches.push({ msgIdx: i, blockIdx: j, parsed });
+        }
       }
     }
   }
@@ -1529,35 +1529,35 @@ function pruneOpenAIMessages(messages, keepRecent = MAX_FULL_PAGE_CONTEXTS) {
   if (!Array.isArray(messages)) return messages;
   const keep = normalizeKeepRecent(keepRecent);
   const toolNameById = new Map();
-
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (msg?.role !== 'assistant' || !Array.isArray(msg.tool_calls)) continue;
-    for (let j = 0; j < msg.tool_calls.length; j++) {
-      const tc = msg.tool_calls[j];
-      const id = tc?.id;
-      const name = tc?.function?.name;
-      if (typeof id === 'string' && typeof name === 'string') {
-        toolNameById.set(id, name);
-      }
-    }
-  }
-
   const matches = [];
+
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg?.role !== 'tool') continue;
-    const fnName = toolNameById.get(msg.tool_call_id) || msg.name;
-    if (fnName !== 'get_page_context') continue;
-    if (typeof msg.content !== 'string') continue;
-    let parsed;
-    try {
-      parsed = JSON.parse(msg.content);
-    } catch {
+    if (!msg) continue;
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      for (let j = 0; j < msg.tool_calls.length; j++) {
+        const tc = msg.tool_calls[j];
+        const id = tc?.id;
+        const name = tc?.function?.name;
+        if (typeof id === 'string' && typeof name === 'string') {
+          toolNameById.set(id, name);
+        }
+      }
       continue;
     }
-    if (parsed && typeof parsed === 'object' && parsed.ok !== false) {
-      matches.push({ msgIdx: i, parsed });
+    if (msg.role === 'tool') {
+      const fnName = toolNameById.get(msg.tool_call_id) || msg.name;
+      if (fnName !== 'get_page_context') continue;
+      if (typeof msg.content !== 'string') continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(msg.content);
+      } catch {
+        continue;
+      }
+      if (parsed && typeof parsed === 'object' && parsed.ok !== false) {
+        matches.push({ msgIdx: i, parsed });
+      }
     }
   }
 
