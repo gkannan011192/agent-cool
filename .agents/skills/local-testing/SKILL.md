@@ -22,7 +22,7 @@ node .agents/skills/local-testing/scripts/verify-extension.mjs
 - **Syntax:** `node --check` on `background.js`, `content.js`, `sidepanel.js`, and `scripts/build.mjs`.
 - **Cross-browser build & safety:** Runs `node scripts/build.mjs`, confirms invalid/path-traversal targets exit non-zero with no side effects, validates `dist/{chrome,firefox,safari}` MV3 manifests and PNG icon dimensions, and checks byte-for-byte sync between root files and `dist/`.
 - **Cross-file contracts & CSP:** Confirms every tool in `sidepanel.js` `TOOLS` has a handler in `background.js`/`content.js` and docs in `README.md`, every `BROWSERPILOT_*` message type has both sender and receiver, `globalThis.browser ?? globalThis.chrome` is preserved, and `sidepanel.html` has no inline scripts or inline `on*=` handlers.
-- **Node VM smoke tests:** Exercises `background.js` (sender validation, URL scheme/relative-path resolution, navigation port-close recovery, port-disconnect overlay cleanup) and `content.js` (`BROWSERPILOT_PING`, CAPTCHA `humanRequired: true` blocking, and password field redaction).
+- **Node VM smoke tests:** Exercises `background.js` (sender validation, URL scheme/relative-path resolution, navigation port-close recovery, multi-tab tool guards for `list_tabs`/`open_tab`/`switch_tab`/`close_tab`, missing-tab `tabClosed: true` handling, and `BROWSERPILOT_PIN_TABS` multi-tab port-disconnect overlay cleanup) and `content.js` (`BROWSERPILOT_PING`, CAPTCHA `humanRequired: true` blocking, and password field redaction).
 
 ## 2. Run the Automated Live Browser E2E Suite (Real Chrome/Chromium via CDP)
 
@@ -34,6 +34,7 @@ node .agents/skills/local-testing/scripts/live-browser-test.mjs
 
 Options:
 - `--headed` — Show the live browser window while tests execute.
+- `--screenshots` — Capture multi-tab verification PNGs into `docs/screenshots/multi-tab/` via CDP `Page.captureScreenshot`.
 - `BROWSER_BIN=/path/to/browser` — Override auto-detected Chrome/Edge/Brave/Chromium binary.
 
 [live-browser-test.mjs](./scripts/live-browser-test.mjs) verifies in a real browser:
@@ -42,8 +43,10 @@ Options:
 3. **Cross-origin navigation HITL gate:** Confirms unrequested cross-origin `host:port` navigation pauses with `#hitl-banner` and clicking **Deny** keeps the tab on the original origin.
 4. **In-page Shadow DOM HUD Stop / Abort:** Confirms `#browserpilot-overlay-host` renders with `data-browserpilot-ignore="true"` and clicking its Shadow DOM **Stop** button halts the run with `"Stopped by user."` and removes the overlay.
 5. **Visible CAPTCHA HITL guardrail:** Navigates to a visible mock CAPTCHA fixture, confirms `#hitl-banner` pauses for human verification without clicking the widget, and cancels cleanly.
-6. **Panel-close overlay cleanup:** Closes the panel window mid-run and verifies `background.js` `port.onDisconnect` automatically removes `#browserpilot-overlay-host` from the pinned tab.
-7. **Zero runtime exceptions:** Asserts zero uncaught exceptions across the MV3 service worker, side panel, and active webpage.
+6. **Multi-tab E2E workflow:** Runs `list_tabs` → `open_tab('/second')` (background tab, operating overlay rendered) → `get_page_context` & `extract_data` on `/second` → `switch_tab` back to root → `close_tab` on agent-owned tab succeeds → `close_tab` on root tab rejected.
+7. **Multi-tab `switch_tab` HITL gate:** Opens a separate user tab (`/user-tab`), verifies `switch_tab` to that non-allowed tab pauses with `#hitl-banner`, and clicking **Deny** blocks switching and keeps overlays off the user tab.
+8. **Panel-close multi-tab overlay cleanup:** Opens a second tab mid-run, closes the panel window, and verifies `background.js` `port.onDisconnect` (`BROWSERPILOT_PIN_TABS`) automatically removes `#browserpilot-overlay-host` from ALL pinned tabs.
+9. **Zero runtime exceptions:** Asserts zero uncaught exceptions across the MV3 service worker, side panel, and active webpages.
 
 > Note: Running `live-browser-test.mjs` binds a local `127.0.0.1` port and spawns Chrome with a temporary `--user-data-dir`, so in sandboxed agent environments run it with `BypassSandbox: true` (after confirming sandboxed execution is blocked).
 

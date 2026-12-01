@@ -144,11 +144,17 @@ await check('Cross-file tool, message, shim, and MV3 CSP contracts', () => {
   const toolsBlockMatch = sidepanelJs.match(/const TOOLS = \[([\s\S]*?)\n\];/);
   assert.ok(toolsBlockMatch, 'Could not locate const TOOLS = [...] in sidepanel.js');
   const declaredTools = [...toolsBlockMatch[1].matchAll(/^\s{4}name:\s*'([^']+)'/gm)].map((m) => m[1]);
-  assert.ok(declaredTools.length >= 7, `Expected >= 7 tools, found ${declaredTools.length}`);
+  assert.ok(declaredTools.length >= 12, `Expected >= 12 tools (including multi-tab tools), found ${declaredTools.length}`);
+
+  for (const requiredTool of ['list_tabs', 'open_tab', 'switch_tab', 'close_tab']) {
+    assert.ok(declaredTools.includes(requiredTool), `Multi-tab tool '${requiredTool}' missing from TOOLS in sidepanel.js`);
+  }
 
   for (const tool of declaredTools) {
     const handled =
-      content.includes(`case '${tool}':`) || bg.includes(`toolName === '${tool}'`);
+      content.includes(`case '${tool}':`) ||
+      bg.includes(`toolName === '${tool}'`) ||
+      bg.includes(`case '${tool}':`);
     assert.ok(handled, `Tool '${tool}' declared in sidepanel.js is not handled in background.js or content.js`);
     assert.ok(readme.includes(tool), `Tool '${tool}' is not documented in README.md`);
   }
@@ -160,19 +166,29 @@ await check('Cross-file tool, message, shim, and MV3 CSP contracts', () => {
     ...[...sidepanelJs.matchAll(/BROWSERPILOT_[A-Z_]+/g)].map((m) => m[0]),
   ]);
   for (const msgType of msgTypes) {
+    // Legacy single-tab port message is intentionally kept in background.js for backward compatibility
+    if (msgType === 'BROWSERPILOT_PIN_TAB') continue;
     const filesUsing = [bg, content, sidepanelJs].filter((s) => s.includes(msgType)).length;
     assert.ok(filesUsing >= 2, `Message type ${msgType} only appears in 1 file (possible broken contract)`);
   }
 });
 
 // 5. Behavioral VM smoke test: background.js
-await check('background.js VM smoke tests (sender guard, URL validation, disconnect cleanup)', async () => {
+await check('background.js VM smoke tests (sender guard, URL validation, multi-tab tools, disconnect cleanup)', async () => {
   const bgSource = readRepoFile('background.js');
   const sentMessages = [];
   let onMessageListener = null;
   let onConnectListener = null;
   let updatedTabUrl = null;
   let tabUpdatedListener = null;
+  let nextTabId = 100;
+
+  const tabsMap = new Map([
+    [42, { id: 42, url: 'https://example.com/start', title: 'Example', windowId: 1, index: 0, active: true }],
+    [43, { id: 43, url: 'https://example.com/user-tab', title: 'User Tab', windowId: 1, index: 1, active: false }],
+    [44, { id: 44, url: 'chrome://extensions', title: 'Extensions', windowId: 1, index: 2, active: false }],
+    [45, { id: 45, url: 'https://other-window.example/', title: 'Other Window', windowId: 2, index: 0, active: true }],
+  ]);
 
   const mockExt = {
     runtime: {
@@ -195,7 +211,7 @@ await check('background.js VM smoke tests (sender guard, URL validation, disconn
       WINDOW_ID_NONE: -1,
       onFocusChanged: { addListener: () => {} },
       onRemoved: { addListener: () => {} },
-      get: async () => ({ id: 1, type: 'normal' }),
+      get: async (id) => ({ id: id ?? 1, type: 'normal' }),
     },
     tabs: {
       onUpdated: {
@@ -207,12 +223,46 @@ await check('background.js VM smoke tests (sender guard, URL validation, disconn
         },
       },
       onRemoved: { addListener: () => {}, removeListener: () => {} },
-      get: async (id) => ({ id, url: updatedTabUrl || 'https://example.com/start', title: 'Example', windowId: 1 }),
-      query: async () => [{ id: 42, url: 'https://example.com/start', title: 'Example', windowId: 1 }],
-      update: async (id, props) => {
-        updatedTabUrl = props.url;
+      get: async (id) => {
+        const tab = tabsMap.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}.`);
+        return { ...tab };
+      },
+      query: async (q = {}) => {
+        let list = [...tabsMap.values()];
+        if (typeof q.windowId === 'number') list = list.filter((t) => t.windowId === q.windowId);
+        if (typeof q.active === 'boolean') list = list.filter((t) => t.active === q.active);
+        return list.map((t) => ({ ...t }));
+      },
+      create: async (props = {}) => {
+        const id = nextTabId++;
+        const tab = {
+          id,
+          url: props.url || 'about:blank',
+          title: 'Opened Tab',
+          status: 'complete',
+          windowId: props.windowId ?? 1,
+          index: props.index ?? tabsMap.size,
+          active: Boolean(props.active),
+        };
+        tabsMap.set(id, tab);
         queueMicrotask(() => tabUpdatedListener?.(id, { status: 'complete' }));
-        return { id, url: props.url };
+        return { ...tab };
+      },
+      update: async (id, props = {}) => {
+        const tab = tabsMap.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}.`);
+        if (props.url) {
+          tab.url = props.url;
+          updatedTabUrl = props.url;
+          queueMicrotask(() => tabUpdatedListener?.(id, { status: 'complete' }));
+        }
+        if (typeof props.active === 'boolean') tab.active = props.active;
+        return { ...tab };
+      },
+      remove: async (id) => {
+        if (!tabsMap.has(id)) throw new Error(`No tab with id: ${id}.`);
+        tabsMap.delete(id);
       },
       sendMessage: async (tabId, msg) => {
         sentMessages.push({ tabId, msg });
@@ -234,6 +284,8 @@ await check('background.js VM smoke tests (sender guard, URL validation, disconn
     Promise,
     Set,
     Map,
+    Array,
+    Number,
     Error,
     setTimeout,
     clearTimeout,
@@ -285,7 +337,101 @@ await check('background.js VM smoke tests (sender guard, URL validation, disconn
   assert.equal(clickNav?.ok, true, 'Navigation port-close after click_element should return ok: true');
   assert.equal(clickNav?.navigated, true, 'Expected navigated: true flag');
 
-  // Port disconnect clears operating overlay on pinned tab
+  // Multi-tab: list_tabs filters restricted URLs and other windows
+  const baseRunContext = { rootTabId: 42, targetTabId: 42, ownedTabIds: [], allowedTabIds: [42] };
+  const listed = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 42,
+    runContext: baseRunContext,
+    toolName: 'list_tabs',
+    args: {},
+  });
+  assert.equal(listed?.ok, true, 'list_tabs should succeed');
+  const listedIds = (listed.tabs || []).map((t) => t.tabId);
+  assert.ok(listedIds.includes(42) && listedIds.includes(43), 'list_tabs should include normal web tabs in root window');
+  assert.ok(!listedIds.includes(44), 'list_tabs must exclude chrome:// restricted tabs');
+  assert.ok(!listedIds.includes(45), 'list_tabs must exclude tabs in other windows');
+
+  // Multi-tab: open_tab validates URL, resolves relative path, and enforces 8-tab cap
+  const badOpen = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 42,
+    runContext: baseRunContext,
+    toolName: 'open_tab',
+    args: { url: 'javascript:alert(1)' },
+  });
+  assert.equal(badOpen?.ok, false, 'open_tab must reject javascript: URL');
+
+  const opened = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 42,
+    runContext: baseRunContext,
+    toolName: 'open_tab',
+    args: { url: '/second' },
+  });
+  assert.equal(opened?.ok, true, 'open_tab with relative URL should succeed');
+  assert.equal(opened?.url, 'https://example.com/second', 'open_tab relative URL should resolve against target tab');
+
+  const capOpen = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 42,
+    runContext: { ...baseRunContext, ownedTabIds: [1, 2, 3, 4, 5, 6, 7, 8] },
+    toolName: 'open_tab',
+    args: { url: '/ninth' },
+  });
+  assert.equal(capOpen?.ok, false, 'open_tab must reject once 8 agent-owned tabs are already open');
+
+  // Multi-tab: switch_tab rejects restricted tabs and other-window tabs
+  const badSwitchRestricted = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 42,
+    runContext: baseRunContext,
+    toolName: 'switch_tab',
+    args: { tabId: 44 },
+  });
+  assert.equal(badSwitchRestricted?.ok, false, 'switch_tab must reject restricted chrome:// tab');
+
+  const badSwitchWindow = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 42,
+    runContext: baseRunContext,
+    toolName: 'switch_tab',
+    args: { tabId: 45 },
+  });
+  assert.equal(badSwitchWindow?.ok, false, 'switch_tab must reject tab in another window');
+
+  // Multi-tab: close_tab rejects root/user tab and allows owned tab
+  const closeRoot = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 42,
+    runContext: { rootTabId: 42, targetTabId: opened.tabId, ownedTabIds: [opened.tabId], allowedTabIds: [42, opened.tabId] },
+    toolName: 'close_tab',
+    args: { tabId: 42 },
+  });
+  assert.equal(closeRoot?.ok, false, 'close_tab must reject root tab');
+
+  const closeOwned = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: opened.tabId,
+    runContext: { rootTabId: 42, targetTabId: opened.tabId, ownedTabIds: [opened.tabId], allowedTabIds: [42, opened.tabId] },
+    toolName: 'close_tab',
+    args: { tabId: opened.tabId },
+  });
+  assert.equal(closeOwned?.ok, true, 'close_tab on agent-owned tab should succeed');
+  assert.equal(closeOwned?.targetTabId, 42, 'close_tab on active target should suggest rootTabId');
+
+  // Missing target tab returns tabClosed: true
+  const missingTab = await callMsg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 9999,
+    runContext: baseRunContext,
+    toolName: 'get_page_context',
+    args: {},
+  });
+  assert.equal(missingTab?.ok, false, 'Tool on missing tab must return ok: false');
+  assert.equal(missingTab?.tabClosed, true, 'Tool on missing tab must return tabClosed: true');
+
+  // Port disconnect clears operating overlay on ALL pinned tabs (BROWSERPILOT_PIN_TABS)
   let portMsgFn = null;
   let portDiscFn = null;
   onConnectListener({
@@ -294,13 +440,17 @@ await check('background.js VM smoke tests (sender guard, URL validation, disconn
     onMessage: { addListener: (fn) => (portMsgFn = fn) },
     onDisconnect: { addListener: (fn) => (portDiscFn = fn) },
   });
-  portMsgFn({ type: 'BROWSERPILOT_PIN_TAB', tabId: 42 });
+  portMsgFn({ type: 'BROWSERPILOT_PIN_TABS', tabIds: [42, 43] });
   sentMessages.length = 0;
   portDiscFn();
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(
     sentMessages.some((m) => m.tabId === 42 && m.msg.type === 'BROWSERPILOT_OPERATING_UI' && m.msg.active === false),
-    'Port disconnect did not clear operating overlay on pinned tab',
+    'Port disconnect did not clear operating overlay on pinned tab 42',
+  );
+  assert.ok(
+    sentMessages.some((m) => m.tabId === 43 && m.msg.type === 'BROWSERPILOT_OPERATING_UI' && m.msg.active === false),
+    'Port disconnect did not clear operating overlay on pinned tab 43',
   );
 });
 
