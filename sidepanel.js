@@ -7,6 +7,7 @@ const MAX_STEPS = 25;
 const MAX_CONSECUTIVE_FAILURES = 5;
 const MAX_HISTORY_MESSAGES = 20;
 const MAX_HISTORY_CHARS = 4000;
+const MAX_FULL_PAGE_CONTEXTS = 2;
 
 const TOOLS = [
   {
@@ -194,6 +195,7 @@ const els = {
   settingsPanel: document.getElementById('settings-panel'),
   providerSummary: document.getElementById('provider-summary'),
   activeTabTitle: document.getElementById('active-tab-title'),
+  tokenUsage: document.getElementById('token-usage'),
   chatLog: document.getElementById('chat-log'),
   hitlBanner: document.getElementById('hitl-banner'),
   hitlTitle: document.getElementById('hitl-title'),
@@ -556,6 +558,7 @@ function renderEmptyState() {
 els.clearChat.addEventListener('click', () => {
   if (runInProgress || abortController) return;
   conversationHistory.length = 0;
+  renderTokenUsage(createTokenUsageState());
   renderEmptyState();
 });
 
@@ -1362,6 +1365,339 @@ function pushConversationTurn(userText, assistantText) {
   }
 }
 
+function summarizePageContextResult(result) {
+  if (!result || typeof result !== 'object' || result.ok === false) {
+    return result;
+  }
+  if (result.pruned === true) {
+    return result;
+  }
+  const elementCount =
+    typeof result.elementCount === 'number'
+      ? result.elementCount
+      : Array.isArray(result.elements)
+        ? result.elements.length
+        : 0;
+  const summary = {
+    ok: true,
+    pruned: true,
+    url: typeof result.url === 'string' ? result.url : '',
+    title: typeof result.title === 'string' ? result.title : '',
+    elementCount,
+    note: 'Older page context pruned to save tokens; call get_page_context again if you need current DOM details.',
+  };
+  if (result.humanVerificationRequired) {
+    summary.humanVerificationRequired = true;
+    if (typeof result.humanVerificationReason === 'string' && result.humanVerificationReason) {
+      summary.humanVerificationReason = result.humanVerificationReason;
+    }
+    if (typeof result.humanVerificationType === 'string' && result.humanVerificationType) {
+      summary.humanVerificationType = result.humanVerificationType;
+    }
+  }
+  if (result.humanVerificationDismissed) {
+    summary.humanVerificationDismissed = true;
+  }
+  return summary;
+}
+
+function normalizeKeepRecent(keepRecent) {
+  if (typeof keepRecent === 'number' && Number.isFinite(keepRecent)) {
+    return Math.max(0, Math.floor(keepRecent));
+  }
+  return MAX_FULL_PAGE_CONTEXTS;
+}
+
+function pruneGeminiContents(contents, keepRecent = MAX_FULL_PAGE_CONTEXTS) {
+  if (!Array.isArray(contents)) return contents;
+  const keep = normalizeKeepRecent(keepRecent);
+  const matches = [];
+
+  for (let i = 0; i < contents.length; i++) {
+    const entry = contents[i];
+    if (!entry || !Array.isArray(entry.parts)) continue;
+    for (let j = 0; j < entry.parts.length; j++) {
+      const part = entry.parts[j];
+      const fnResp = part?.functionResponse;
+      if (!fnResp || fnResp.name !== 'get_page_context') continue;
+      const resp = fnResp.response;
+      if (!resp || typeof resp !== 'object') continue;
+      if (Object.prototype.hasOwnProperty.call(resp, 'result')) {
+        if (resp.result && typeof resp.result === 'object' && resp.result.ok !== false) {
+          matches.push({ msgIdx: i, partIdx: j, wrapped: true, payload: resp.result });
+        }
+      } else if (resp.ok !== false && (Array.isArray(resp.elements) || typeof resp.textPreview === 'string')) {
+        matches.push({ msgIdx: i, partIdx: j, wrapped: false, payload: resp });
+      }
+    }
+  }
+
+  const pruneCount = matches.length - keep;
+  if (pruneCount <= 0) return contents.slice();
+
+  const pruneByMsg = new Map();
+  for (let k = 0; k < pruneCount; k++) {
+    const m = matches[k];
+    if (!pruneByMsg.has(m.msgIdx)) pruneByMsg.set(m.msgIdx, new Map());
+    pruneByMsg.get(m.msgIdx).set(m.partIdx, m);
+  }
+
+  return contents.map((entry, idx) => {
+    const partMap = pruneByMsg.get(idx);
+    if (!partMap) return entry;
+    const nextParts = entry.parts.map((part, pIdx) => {
+      const match = partMap.get(pIdx);
+      if (!match) return part;
+      const summary = summarizePageContextResult(match.payload);
+      return {
+        ...part,
+        functionResponse: {
+          ...part.functionResponse,
+          response: match.wrapped
+            ? { ...part.functionResponse.response, result: summary }
+            : summary,
+        },
+      };
+    });
+    return { ...entry, parts: nextParts };
+  });
+}
+
+function pruneAnthropicMessages(messages, keepRecent = MAX_FULL_PAGE_CONTEXTS) {
+  if (!Array.isArray(messages)) return messages;
+  const keep = normalizeKeepRecent(keepRecent);
+  const toolNameById = new Map();
+  const matches = [];
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg || !Array.isArray(msg.content)) continue;
+    if (msg.role === 'assistant') {
+      for (let j = 0; j < msg.content.length; j++) {
+        const block = msg.content[j];
+        if (block?.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
+          toolNameById.set(block.id, block.name);
+        }
+      }
+      continue;
+    }
+    if (msg.role === 'user') {
+      for (let j = 0; j < msg.content.length; j++) {
+        const block = msg.content[j];
+        if (block?.type !== 'tool_result' || block.is_error) continue;
+        if (toolNameById.get(block.tool_use_id) !== 'get_page_context') continue;
+        if (typeof block.content !== 'string') continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(block.content);
+        } catch {
+          continue;
+        }
+        if (parsed && typeof parsed === 'object' && parsed.ok !== false) {
+          matches.push({ msgIdx: i, blockIdx: j, parsed });
+        }
+      }
+    }
+  }
+
+  const pruneCount = matches.length - keep;
+  if (pruneCount <= 0) return messages.slice();
+
+  const pruneByMsg = new Map();
+  for (let k = 0; k < pruneCount; k++) {
+    const m = matches[k];
+    if (!pruneByMsg.has(m.msgIdx)) pruneByMsg.set(m.msgIdx, new Map());
+    pruneByMsg.get(m.msgIdx).set(m.blockIdx, m.parsed);
+  }
+
+  return messages.map((msg, idx) => {
+    const blockMap = pruneByMsg.get(idx);
+    if (!blockMap) return msg;
+    const nextContent = msg.content.map((block, bIdx) => {
+      const parsed = blockMap.get(bIdx);
+      if (!parsed) return block;
+      return {
+        ...block,
+        content: JSON.stringify(summarizePageContextResult(parsed)),
+      };
+    });
+    return { ...msg, content: nextContent };
+  });
+}
+
+function pruneOpenAIMessages(messages, keepRecent = MAX_FULL_PAGE_CONTEXTS) {
+  if (!Array.isArray(messages)) return messages;
+  const keep = normalizeKeepRecent(keepRecent);
+  const toolNameById = new Map();
+  const matches = [];
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg) continue;
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      for (let j = 0; j < msg.tool_calls.length; j++) {
+        const tc = msg.tool_calls[j];
+        const id = tc?.id;
+        const name = tc?.function?.name;
+        if (typeof id === 'string' && typeof name === 'string') {
+          toolNameById.set(id, name);
+        }
+      }
+      continue;
+    }
+    if (msg.role === 'tool') {
+      const fnName = toolNameById.get(msg.tool_call_id) || msg.name;
+      if (fnName !== 'get_page_context') continue;
+      if (typeof msg.content !== 'string') continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(msg.content);
+      } catch {
+        continue;
+      }
+      if (parsed && typeof parsed === 'object' && parsed.ok !== false) {
+        matches.push({ msgIdx: i, parsed });
+      }
+    }
+  }
+
+  const pruneCount = matches.length - keep;
+  if (pruneCount <= 0) return messages.slice();
+
+  const pruneByMsg = new Map();
+  for (let k = 0; k < pruneCount; k++) {
+    const m = matches[k];
+    pruneByMsg.set(m.msgIdx, m.parsed);
+  }
+
+  return messages.map((msg, idx) => {
+    const parsed = pruneByMsg.get(idx);
+    if (!parsed) return msg;
+    return {
+      ...msg,
+      content: JSON.stringify(summarizePageContextResult(parsed)),
+    };
+  });
+}
+
+function pruneProviderMessages(provider, messages, keepRecent = MAX_FULL_PAGE_CONTEXTS) {
+  if (provider === 'gemini') return pruneGeminiContents(messages, keepRecent);
+  if (provider === 'anthropic') return pruneAnthropicMessages(messages, keepRecent);
+  return pruneOpenAIMessages(messages, keepRecent);
+}
+
+function toTokenCount(val) {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+}
+
+function extractTokenUsage(provider, data) {
+  if (!data || typeof data !== 'object') return null;
+
+  let prompt = null;
+  let completion = null;
+  let total = null;
+
+  if (provider === 'gemini') {
+    const u = data.usageMetadata;
+    if (!u || typeof u !== 'object') return null;
+    prompt = toTokenCount(u.promptTokenCount);
+    completion = toTokenCount(u.candidatesTokenCount);
+    total = toTokenCount(u.totalTokenCount);
+  } else if (provider === 'anthropic') {
+    const u = data.usage;
+    if (!u || typeof u !== 'object') return null;
+    prompt = toTokenCount(u.input_tokens);
+    completion = toTokenCount(u.output_tokens);
+    total = toTokenCount(u.total_tokens);
+  } else {
+    const u = data.usage;
+    if (!u || typeof u !== 'object') return null;
+    prompt = toTokenCount(u.prompt_tokens);
+    completion = toTokenCount(u.completion_tokens);
+    total = toTokenCount(u.total_tokens);
+  }
+
+  if (prompt === null && completion === null && total === null) {
+    return null;
+  }
+
+  const promptTokens = prompt ?? 0;
+  const completionTokens = completion ?? 0;
+  const totalTokens = total ?? promptTokens + completionTokens;
+  return { promptTokens, completionTokens, totalTokens };
+}
+
+function createTokenUsageState() {
+  return {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    requestsWithUsage: 0,
+  };
+}
+
+function accumulateTokenUsage(state, usage) {
+  if (!state || !usage) return state;
+  state.promptTokens += usage.promptTokens || 0;
+  state.completionTokens += usage.completionTokens || 0;
+  state.totalTokens += usage.totalTokens || 0;
+  state.requestsWithUsage += 1;
+  return state;
+}
+
+function formatTokenCount(count) {
+  const n = typeof count === 'number' && Number.isFinite(count) && count >= 0 ? Math.round(count) : 0;
+  if (n >= 1_000_000) {
+    return (n / 1_000_000).toFixed(n >= 10_000_000 ? 1 : 2).replace(/\.?0+$/, '') + 'M';
+  }
+  if (n >= 1_000) {
+    return (n / 1_000).toFixed(1).replace(/\.0$/, '') + 'k';
+  }
+  return String(n);
+}
+
+function formatTokenUsageSummary(usageState) {
+  if (!usageState || !usageState.requestsWithUsage) {
+    return { text: '', title: '' };
+  }
+  const text =
+    formatTokenCount(usageState.totalTokens) +
+    ' tok (' +
+    formatTokenCount(usageState.promptTokens) +
+    '↑ ' +
+    formatTokenCount(usageState.completionTokens) +
+    '↓)';
+  const title =
+    'Prompt: ' +
+    usageState.promptTokens.toLocaleString() +
+    ' · Completion: ' +
+    usageState.completionTokens.toLocaleString() +
+    ' · Total: ' +
+    usageState.totalTokens.toLocaleString() +
+    ' tokens';
+  return { text, title };
+}
+
+function renderTokenUsage(usageState) {
+  if (!els.tokenUsage) return;
+  if (!usageState || !usageState.requestsWithUsage) {
+    els.tokenUsage.textContent = '';
+    els.tokenUsage.title = '';
+    els.tokenUsage.classList.add('hidden');
+    els.tokenUsage.removeAttribute('data-prompt-tokens');
+    els.tokenUsage.removeAttribute('data-completion-tokens');
+    els.tokenUsage.removeAttribute('data-total-tokens');
+    return;
+  }
+  const { text, title } = formatTokenUsageSummary(usageState);
+  els.tokenUsage.textContent = text;
+  els.tokenUsage.title = title;
+  els.tokenUsage.setAttribute('data-prompt-tokens', String(usageState.promptTokens));
+  els.tokenUsage.setAttribute('data-completion-tokens', String(usageState.completionTokens));
+  els.tokenUsage.setAttribute('data-total-tokens', String(usageState.totalTokens));
+  els.tokenUsage.classList.remove('hidden');
+}
+
 async function runAgent(promptText) {
   runInProgress = true;
   await configReady;
@@ -1406,7 +1742,18 @@ async function runAgent(promptText) {
     stopNotice: '',
     fatalStop: false,
     dismissedChallengeTextKeys: new Set(),
+    tokenUsage: createTokenUsageState(),
   };
+
+  renderTokenUsage(runState.tokenUsage);
+
+  function recordProviderTokenUsage(data) {
+    const usage = extractTokenUsage(runConfig.provider, data);
+    if (usage) {
+      accumulateTokenUsage(runState.tokenUsage, usage);
+      renderTokenUsage(runState.tokenUsage);
+    }
+  }
 
   async function ensureStepBudget() {
     if (runState.steps < runState.stepLimit) return true;
@@ -1526,13 +1873,14 @@ async function runAgent(promptText) {
             signal,
             body: JSON.stringify({
               systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-              contents,
+              contents: pruneGeminiContents(contents),
               tools: [{ functionDeclarations: geminiFunctionDeclarations }],
             }),
           }
         );
         const data = await parseJsonResponse(res, 'Gemini');
         throwIfAborted(signal);
+        recordProviderTokenUsage(data);
 
         const blockReason = data.promptFeedback?.blockReason;
         const candidate = data.candidates?.[0];
@@ -1630,11 +1978,12 @@ async function runAgent(promptText) {
               description: t.description,
               input_schema: t.parameters,
             })),
-            messages,
+            messages: pruneAnthropicMessages(messages),
           }),
         });
         const data = await parseJsonResponse(res, 'Anthropic');
         throwIfAborted(signal);
+        recordProviderTokenUsage(data);
 
         const stopReason = data.stop_reason;
         const blocks = Array.isArray(data.content) ? data.content : [];
@@ -1726,12 +2075,13 @@ async function runAgent(promptText) {
           signal,
           body: JSON.stringify({
             model: runConfig.model,
-            messages,
+            messages: pruneOpenAIMessages(messages),
             tools: TOOLS.map((t) => ({ type: 'function', function: t })),
           }),
         });
         const data = await parseJsonResponse(res, def.label);
         throwIfAborted(signal);
+        recordProviderTokenUsage(data);
 
         const choice = data.choices?.[0];
         const msg = choice?.message;

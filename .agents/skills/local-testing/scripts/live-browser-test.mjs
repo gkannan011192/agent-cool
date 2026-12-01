@@ -36,6 +36,10 @@ const CAPTURE_STEP_LIMIT_ARG = process.argv.find((a) => a.startsWith('--capture-
 const CAPTURE_STEP_LIMIT_DIR = CAPTURE_STEP_LIMIT_ARG
   ? CAPTURE_STEP_LIMIT_ARG.slice('--capture-step-limit-dir='.length)
   : '';
+const CAPTURE_ISSUE12_ARG = process.argv.find((a) => a.startsWith('--capture-issue12-dir='));
+const CAPTURE_ISSUE12_DIR = CAPTURE_ISSUE12_ARG
+  ? CAPTURE_ISSUE12_ARG.slice('--capture-issue12-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -168,6 +172,9 @@ function startFixtureServer() {
     multitab: {},
     holdBeforeSwitch: null,
     releaseBeforeSwitch: null,
+    tokenPruningRequestMessages: null,
+    holdTokenPruningMidRun: null,
+    releaseTokenPruningMidRun: null,
   };
 
   const HOME_HTML = `<!doctype html>
@@ -406,6 +413,38 @@ function startFixtureServer() {
       return toolCall(`md_wait_${toolMsgs.length}`, 'wait_briefly', { ms: 2000 });
     }
 
+    // Scenario J: Smart DOM context pruning + live token usage meter
+    if (userPrompt.includes('[TOKEN_PRUNING]')) {
+      if (toolMsgs.length === 0) {
+        return {
+          ...toolCall('tp1', 'get_page_context', { includeText: true }),
+          usage: { prompt_tokens: 420, completion_tokens: 80, total_tokens: 500 },
+        };
+      }
+      if (toolMsgs.length === 1) {
+        return {
+          ...toolCall('tp2', 'get_page_context', { includeText: true }),
+          usage: { prompt_tokens: 540, completion_tokens: 90, total_tokens: 630 },
+        };
+      }
+      if (toolMsgs.length === 2) {
+        return {
+          ...toolCall('tp3', 'get_page_context', { includeText: true }),
+          usage: { prompt_tokens: 660, completion_tokens: 110, total_tokens: 770 },
+        };
+      }
+      state.tokenPruningRequestMessages = msgs;
+      return {
+        ...finalMsg('TOKEN_PRUNING_SUCCESS: verified smart DOM pruning and live token usage meter.'),
+        usage: { prompt_tokens: 480, completion_tokens: 120, total_tokens: 600 },
+      };
+    }
+
+    // Scenario K: Endpoint omitting usage metadata keeps token meter hidden
+    if (userPrompt.includes('[NO_USAGE]')) {
+      return finalMsg('NO_USAGE_OK: completed without usage metadata.');
+    }
+
     return finalMsg('OK');
   }
 
@@ -432,6 +471,9 @@ function startFixtureServer() {
         const toolMsgs = msgs.filter((m) => m.role === 'tool');
         if (userPrompt.includes('[MULTITAB]') && toolMsgs.length === 4 && state.holdBeforeSwitch) {
           await state.holdBeforeSwitch;
+        }
+        if (userPrompt.includes('[TOKEN_PRUNING]') && toolMsgs.length === 2 && state.holdTokenPruningMidRun) {
+          await state.holdTokenPruningMidRun;
         }
         if (state.slowToolDelayMs > 0) {
           await new Promise((r) => setTimeout(r, state.slowToolDelayMs));
@@ -1089,7 +1131,123 @@ try {
     }
   });
 
-  // TEST 8: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
+  // TEST 8: Smart DOM context pruning + live token usage meter in side panel
+  await test('Live Chrome: token usage meter updates during run, resets on clear, hides without usage, and prunes older get_page_context', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'BrowserPilot Live Fixture'`),
+      { label: 'home reload for token usage & pruning test' },
+    );
+
+    const captureIssue12Frame = async (filename) => {
+      if (!CAPTURE_ISSUE12_DIR) return;
+      fs.mkdirSync(CAPTURE_ISSUE12_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, panelSession);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE12_DIR, filename), Buffer.from(data, 'base64'));
+    };
+
+    // Clear chat and verify token meter starts hidden
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+    const hiddenBefore = await cdp.eval(panelSession, `document.getElementById('token-usage').classList.contains('hidden')`);
+    assert.equal(hiddenBefore, true, 'Token usage meter must be hidden after Clear');
+    await captureIssue12Frame('frame-01.png');
+
+    // Hold mid-run after 2 tool calls so we verify live in-progress updates & capture mid-run frame
+    fixture.state.holdTokenPruningMidRun = new Promise((resolve) => {
+      fixture.state.releaseTokenPruningMidRun = resolve;
+    });
+
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[TOKEN_PRUNING] Inspect page multiple times and summarize';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    try {
+      // Mid-run: meter must become visible with partial accumulated tokens (500 + 630 = 1130)
+      await waitFor(
+        () =>
+          cdp.eval(
+            panelSession,
+            `!document.getElementById('token-usage').classList.contains('hidden') &&
+             document.getElementById('token-usage').getAttribute('data-total-tokens') === '1130'`,
+          ),
+        { timeoutMs: 12000, label: 'mid-run token usage update (1130)' },
+      );
+      await captureIssue12Frame('frame-02.png');
+    } finally {
+      fixture.state.releaseTokenPruningMidRun?.();
+      fixture.state.holdTokenPruningMidRun = null;
+      fixture.state.releaseTokenPruningMidRun = null;
+    }
+
+    // Wait for completion
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('TOKEN_PRUNING_SUCCESS')`),
+      { timeoutMs: 15000, label: 'TOKEN_PRUNING_SUCCESS in chat log' },
+    );
+
+    const meterState = await cdp.eval(
+      panelSession,
+      `(() => {
+        const el = document.getElementById('token-usage');
+        return {
+          hidden: el.classList.contains('hidden'),
+          text: el.textContent,
+          title: el.title,
+          prompt: el.getAttribute('data-prompt-tokens'),
+          completion: el.getAttribute('data-completion-tokens'),
+          total: el.getAttribute('data-total-tokens'),
+        };
+      })()`,
+    );
+    assert.equal(meterState.hidden, false, 'Token meter must be visible after run with usage metadata');
+    assert.equal(meterState.prompt, '2100', `Expected 2100 prompt tokens, got ${meterState.prompt}`);
+    assert.equal(meterState.completion, '400', `Expected 400 completion tokens, got ${meterState.completion}`);
+    assert.equal(meterState.total, '2500', `Expected 2500 total tokens, got ${meterState.total}`);
+    assert.ok(meterState.text.includes('2.5k tok'), `Unexpected token meter text: ${meterState.text}`);
+    assert.ok(meterState.title.includes('2,100') && meterState.title.includes('400') && meterState.title.includes('2,500'));
+    await captureIssue12Frame('frame-03.png');
+
+    // Verify smart DOM context pruning on the 4th LLM request (3 get_page_context tool results)
+    assert.ok(Array.isArray(fixture.state.tokenPruningRequestMessages), 'Expected captured LLM request messages');
+    const toolReplies = fixture.state.tokenPruningRequestMessages.filter((m) => m.role === 'tool');
+    assert.equal(toolReplies.length, 3, `Expected 3 tool replies in 4th turn, got ${toolReplies.length}`);
+    const firstCtx = JSON.parse(toolReplies[0].content);
+    const secondCtx = JSON.parse(toolReplies[1].content);
+    const thirdCtx = JSON.parse(toolReplies[2].content);
+    assert.equal(firstCtx.pruned, true, 'Oldest get_page_context must be pruned on 4th turn');
+    assert.equal(firstCtx.elements, undefined, 'Pruned get_page_context must omit elements array');
+    assert.ok(firstCtx.elementCount > 0, 'Pruned get_page_context must preserve elementCount');
+    assert.equal(secondCtx.pruned, undefined, '2nd most recent get_page_context must remain intact');
+    assert.ok(Array.isArray(secondCtx.elements) && secondCtx.elements.length > 0);
+    assert.equal(thirdCtx.pruned, undefined, 'Most recent get_page_context must remain intact');
+    assert.ok(Array.isArray(thirdCtx.elements) && thirdCtx.elements.length > 0);
+
+    // Clear resets and hides the meter
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+    const hiddenAfterClear = await cdp.eval(panelSession, `document.getElementById('token-usage').classList.contains('hidden')`);
+    assert.equal(hiddenAfterClear, true, 'Clear must reset and hide token usage meter');
+
+    // Run without usage metadata keeps meter cleanly hidden
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[NO_USAGE] Say hello without usage metadata';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('NO_USAGE_OK')`),
+      { timeoutMs: 12000, label: 'NO_USAGE_OK in chat log' },
+    );
+    const hiddenWithoutUsage = await cdp.eval(panelSession, `document.getElementById('token-usage').classList.contains('hidden')`);
+    assert.equal(hiddenWithoutUsage, true, 'Token meter must remain hidden when endpoint omits usage');
+  });
+
+  // TEST 9: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
   await test('Live Chrome: closing panel mid-run clears overlays on ALL pinned tabs via BROWSERPILOT_PIN_TABS', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(

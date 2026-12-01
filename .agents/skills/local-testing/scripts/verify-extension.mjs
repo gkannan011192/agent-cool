@@ -630,6 +630,394 @@ await check('content.js VM smoke tests (PING, CAPTCHA block, password redaction)
   assert.equal(ctx.elements?.[0]?.value, '[REDACTED]', 'Non-empty password field must be redacted');
 });
 
+// 7. Behavioral VM tests: sidepanel.js (smart DOM context pruning & token usage meter)
+await check('sidepanel.js VM tests (smart DOM pruning across providers & token usage parsing/meter)', async () => {
+  const sidepanelSource = readRepoFile('sidepanel.js');
+
+  class FakeClassList {
+    constructor(initial = []) {
+      this._set = new Set(initial);
+    }
+    add(...cls) {
+      for (const c of cls) this._set.add(c);
+    }
+    remove(...cls) {
+      for (const c of cls) this._set.delete(c);
+    }
+    contains(c) {
+      return this._set.has(c);
+    }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this._set.has(c)) this._set.delete(c);
+        else this._set.add(c);
+      } else if (force) {
+        this._set.add(c);
+      } else {
+        this._set.delete(c);
+      }
+    }
+  }
+
+  class FakeDomEl {
+    constructor(id = '') {
+      this.id = id;
+      this.value = '';
+      this.textContent = '';
+      this.innerHTML = '';
+      this.title = '';
+      this.disabled = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 0;
+      this.style = {};
+      this.attrs = {};
+      this.children = [];
+      this.classList = new FakeClassList(id === 'token-usage' || id === 'hitl-banner' ? ['hidden'] : []);
+    }
+    addEventListener() {}
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+    focus() {}
+  }
+
+  const domById = new Map();
+  const getEl = (id) => {
+    if (!domById.has(id)) domById.set(id, new FakeDomEl(id));
+    return domById.get(id);
+  };
+
+  const sandbox = {
+    globalThis: {},
+    window: null,
+    document: {
+      getElementById: (id) => getEl(id),
+      createElement: (tag) => new FakeDomEl(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    chrome: {
+      storage: {
+        local: {
+          get: async () => ({}),
+          set: async () => {},
+        },
+      },
+      runtime: {
+        connect: () => ({
+          postMessage: () => {},
+          onDisconnect: { addListener: () => {} },
+        }),
+        onMessage: { addListener: () => {} },
+        sendMessage: async () => ({ ok: true, tab: { id: 1, title: 'Test', url: 'https://example.com' } }),
+      },
+      tabs: {
+        onActivated: { addListener: () => {} },
+        onUpdated: { addListener: () => {} },
+      },
+    },
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Number,
+    String,
+    Math,
+    JSON,
+    Date,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.window.addEventListener = () => {};
+
+  // Expose top-level helper functions for direct testing inside the VM
+  const instrumented = `${sidepanelSource}\n;globalThis.__bpTestExports = {
+    summarizePageContextResult,
+    pruneGeminiContents,
+    pruneAnthropicMessages,
+    pruneOpenAIMessages,
+    pruneProviderMessages,
+    extractTokenUsage,
+    createTokenUsageState,
+    accumulateTokenUsage,
+    formatTokenCount,
+    formatTokenUsageSummary,
+    renderTokenUsage,
+  };`;
+  vm.runInNewContext(instrumented, sandbox, { filename: 'sidepanel.js' });
+  const api = sandbox.__bpTestExports;
+  assert.ok(api && typeof api.pruneProviderMessages === 'function', 'Expected pruning helpers in sidepanel.js');
+  assert.ok(typeof api.extractTokenUsage === 'function', 'Expected token usage helpers in sidepanel.js');
+
+  const makePageCtx = (n, extra = {}) => ({
+    ok: true,
+    url: `https://example.com/page-${n}`,
+    title: `Page ${n}`,
+    elements: [
+      { id: `e${n}1`, tag: 'button', text: `Btn ${n}` },
+      { id: `e${n}2`, tag: 'input', name: `field_${n}` },
+    ],
+    textPreview: `Body text for page ${n}`.repeat(10),
+    ...extra,
+  });
+
+  // Seed visible chat log to verify pruning never mutates it
+  const chatLogEl = getEl('chat-log');
+  chatLogEl.innerHTML = '<div class="msg">Existing chat transcript</div>';
+
+  // --- (a) Gemini pruning ---
+  const geminiContents = [
+    { role: 'user', parts: [{ text: 'Inspect pages' }] },
+    { role: 'model', parts: [{ functionCall: { id: 'g1', name: 'get_page_context', args: {} } }] },
+    {
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            id: 'g1',
+            name: 'get_page_context',
+            response: {
+              result: makePageCtx(1, {
+                humanVerificationRequired: true,
+                humanVerificationReason: 'CAPTCHA visible',
+                humanVerificationType: 'recaptcha',
+              }),
+            },
+          },
+        },
+      ],
+    },
+    { role: 'model', parts: [{ functionCall: { id: 'g_err', name: 'get_page_context', args: {} } }] },
+    {
+      role: 'user',
+      parts: [{ functionResponse: { id: 'g_err', name: 'get_page_context', response: { result: { ok: false, error: 'Restricted tab' } } } }],
+    },
+    { role: 'model', parts: [{ functionCall: { id: 'g2', name: 'get_page_context', args: {} } }] },
+    { role: 'user', parts: [{ functionResponse: { id: 'g2', name: 'get_page_context', response: { result: makePageCtx(2) } } }] },
+    { role: 'model', parts: [{ functionCall: { id: 'g_click', name: 'click_element', args: { agentId: 'e21' } } }] },
+    { role: 'user', parts: [{ functionResponse: { id: 'g_click', name: 'click_element', response: { result: { ok: true, clicked: 'e21' } } } }] },
+    { role: 'model', parts: [{ functionCall: { id: 'g3', name: 'get_page_context', args: {} } }] },
+    { role: 'user', parts: [{ functionResponse: { id: 'g3', name: 'get_page_context', response: { result: makePageCtx(3) } } }] },
+    { role: 'model', parts: [{ functionCall: { id: 'g4', name: 'get_page_context', args: {} } }] },
+    { role: 'user', parts: [{ functionResponse: { id: 'g4', name: 'get_page_context', response: { result: makePageCtx(4) } } }] },
+  ];
+  const geminiSnapshotBefore = JSON.stringify(geminiContents);
+  const prunedGemini = api.pruneProviderMessages('gemini', geminiContents);
+
+  // Original array & chat log untouched
+  assert.equal(JSON.stringify(geminiContents), geminiSnapshotBefore, 'Gemini pruning must not mutate original contents');
+  assert.equal(chatLogEl.innerHTML, '<div class="msg">Existing chat transcript</div>', 'Pruning must not mutate visible chat log');
+
+  // Entry 1 (oldest) compacted with humanVerification metadata preserved & id/name intact
+  const g1Resp = prunedGemini[2].parts[0].functionResponse;
+  assert.equal(g1Resp.id, 'g1');
+  assert.equal(g1Resp.name, 'get_page_context');
+  assert.equal(g1Resp.response.result.pruned, true);
+  assert.equal(g1Resp.response.result.elementCount, 2);
+  assert.equal(g1Resp.response.result.url, 'https://example.com/page-1');
+  assert.equal(g1Resp.response.result.elements, undefined);
+  assert.equal(g1Resp.response.result.textPreview, undefined);
+  assert.equal(g1Resp.response.result.humanVerificationRequired, true);
+  assert.equal(g1Resp.response.result.humanVerificationReason, 'CAPTCHA visible');
+  assert.equal(g1Resp.response.result.humanVerificationType, 'recaptcha');
+
+  // Error get_page_context untouched
+  assert.deepEqual(prunedGemini[4].parts[0].functionResponse.response.result, { ok: false, error: 'Restricted tab' });
+
+  // Entry 2 compacted
+  const g2Resp = prunedGemini[6].parts[0].functionResponse.response.result;
+  assert.equal(g2Resp.pruned, true);
+  assert.equal(g2Resp.elementCount, 2);
+
+  // Non-get_page_context tool untouched
+  assert.deepEqual(prunedGemini[8].parts[0].functionResponse.response.result, { ok: true, clicked: 'e21' });
+
+  // Latest 2 (entries 3 and 4) kept verbatim
+  assert.equal(prunedGemini[10].parts[0].functionResponse.response.result.pruned, undefined);
+  assert.equal(prunedGemini[10].parts[0].functionResponse.response.result.elements.length, 2);
+  assert.equal(prunedGemini[12].parts[0].functionResponse.response.result.pruned, undefined);
+  assert.equal(prunedGemini[12].parts[0].functionResponse.response.result.elements.length, 2);
+
+  // --- (b) Anthropic pruning ---
+  const anthropicMessages = [
+    { role: 'user', content: 'Inspect pages' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: JSON.stringify(makePageCtx(1)) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_err', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_err', is_error: true, content: JSON.stringify({ ok: false, error: 'boom' }) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_ext', name: 'extract_data', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_ext', content: JSON.stringify({ ok: true, items: ['a'] }) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_2', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_2', content: JSON.stringify(makePageCtx(2)) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_3', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_3', content: JSON.stringify(makePageCtx(3)) }] },
+  ];
+  const anthropicSnapshotBefore = JSON.stringify(anthropicMessages);
+  const prunedAnthropic = api.pruneProviderMessages('anthropic', anthropicMessages);
+  assert.equal(JSON.stringify(anthropicMessages), anthropicSnapshotBefore, 'Anthropic pruning must not mutate original messages');
+
+  const a1Block = prunedAnthropic[2].content[0];
+  assert.equal(a1Block.type, 'tool_result');
+  assert.equal(a1Block.tool_use_id, 'tu_1');
+  const a1Parsed = JSON.parse(a1Block.content);
+  assert.equal(a1Parsed.pruned, true);
+  assert.equal(a1Parsed.elementCount, 2);
+  assert.equal(a1Parsed.elements, undefined);
+
+  // is_error and extract_data untouched
+  assert.equal(prunedAnthropic[4].content[0].is_error, true);
+  assert.deepEqual(JSON.parse(prunedAnthropic[6].content[0].content), { ok: true, items: ['a'] });
+
+  // Latest 2 (tu_2, tu_3) kept verbatim
+  assert.equal(JSON.parse(prunedAnthropic[8].content[0].content).elements.length, 2);
+  assert.equal(JSON.parse(prunedAnthropic[10].content[0].content).elements.length, 2);
+
+  // --- (c) OpenAI-compatible pruning ---
+  const openaiMessages = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'Inspect pages' },
+    { role: 'assistant', tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'tc_1', content: JSON.stringify(makePageCtx(1)) },
+    { role: 'assistant', tool_calls: [{ id: 'tc_2', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'tc_2', content: JSON.stringify(makePageCtx(2)) },
+    { role: 'assistant', tool_calls: [{ id: 'tc_3', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'tc_3', content: JSON.stringify(makePageCtx(3)) },
+  ];
+  const openaiSnapshotBefore = JSON.stringify(openaiMessages);
+  const prunedOpenAI = api.pruneProviderMessages('openai', openaiMessages);
+  assert.equal(JSON.stringify(openaiMessages), openaiSnapshotBefore, 'OpenAI pruning must not mutate original messages');
+
+  assert.equal(prunedOpenAI[3].tool_call_id, 'tc_1');
+  const o1Parsed = JSON.parse(prunedOpenAI[3].content);
+  assert.equal(o1Parsed.pruned, true);
+  assert.equal(o1Parsed.elementCount, 2);
+  assert.equal(o1Parsed.elements, undefined);
+  assert.equal(JSON.parse(prunedOpenAI[5].content).elements.length, 2);
+  assert.equal(JSON.parse(prunedOpenAI[7].content).elements.length, 2);
+
+  // keepRecent = 1 keeps only the latest 1 verbatim
+  const prunedOpenAIKeep1 = api.pruneProviderMessages('openai', openaiMessages, 1);
+  assert.equal(JSON.parse(prunedOpenAIKeep1[3].content).pruned, true);
+  assert.equal(JSON.parse(prunedOpenAIKeep1[5].content).pruned, true);
+  assert.equal(JSON.parse(prunedOpenAIKeep1[7].content).elements.length, 2);
+
+  // Repeated fallback tool_call_id ('call_0') across mixed OpenAI turns must not corrupt other tools or skip pruning
+  const repeatedIdOpenAI = [
+    { role: 'user', content: 'Mixed tools with fallback call_0' },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'extract_data', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify({ ok: true, items: [{ text: 'keep-me' }] }) },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify(makePageCtx(1)) },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify(makePageCtx(2)) },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'get_page_context', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify(makePageCtx(3)) },
+    { role: 'assistant', tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'click_element', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_0', content: JSON.stringify({ ok: true, clicked: 'e31' }) },
+  ];
+  const prunedRepeatedOpenAI = api.pruneProviderMessages('openai', repeatedIdOpenAI);
+  assert.deepEqual(
+    JSON.parse(prunedRepeatedOpenAI[2].content),
+    { ok: true, items: [{ text: 'keep-me' }] },
+    'Repeated call_0 must not corrupt earlier extract_data result',
+  );
+  assert.equal(
+    JSON.parse(prunedRepeatedOpenAI[4].content).pruned,
+    true,
+    'Older get_page_context with repeated call_0 must still be pruned even when later click_element reuses call_0',
+  );
+  assert.equal(JSON.parse(prunedRepeatedOpenAI[6].content).elements.length, 2);
+  assert.equal(JSON.parse(prunedRepeatedOpenAI[8].content).elements.length, 2);
+  assert.deepEqual(JSON.parse(prunedRepeatedOpenAI[10].content), { ok: true, clicked: 'e31' });
+
+  // Repeated tool_use_id ('tu_0') across mixed Anthropic turns must not corrupt other tools or skip pruning
+  const repeatedIdAnthropic = [
+    { role: 'user', content: 'Mixed tools with repeated tu_0' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'extract_data', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify({ ok: true, items: ['a'] }) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify(makePageCtx(1)) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify(makePageCtx(2)) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'get_page_context', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify(makePageCtx(3)) }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_0', name: 'click_element', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_0', content: JSON.stringify({ ok: true, clicked: 'e31' }) }] },
+  ];
+  const prunedRepeatedAnthropic = api.pruneProviderMessages('anthropic', repeatedIdAnthropic);
+  assert.deepEqual(JSON.parse(prunedRepeatedAnthropic[2].content[0].content), { ok: true, items: ['a'] });
+  assert.equal(JSON.parse(prunedRepeatedAnthropic[4].content[0].content).pruned, true);
+  assert.equal(JSON.parse(prunedRepeatedAnthropic[6].content[0].content).elements.length, 2);
+  assert.equal(JSON.parse(prunedRepeatedAnthropic[8].content[0].content).elements.length, 2);
+  assert.deepEqual(JSON.parse(prunedRepeatedAnthropic[10].content[0].content), { ok: true, clicked: 'e31' });
+
+  // --- (d) Token usage parsing, accumulation & DOM rendering ---
+  const geminiUsage = api.extractTokenUsage('gemini', {
+    usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 300, totalTokenCount: 1500 },
+  });
+  assert.deepEqual({ ...geminiUsage }, { promptTokens: 1200, completionTokens: 300, totalTokens: 1500 });
+
+  const anthropicUsage = api.extractTokenUsage('anthropic', {
+    usage: { input_tokens: 800, output_tokens: 250 },
+  });
+  assert.deepEqual({ ...anthropicUsage }, { promptTokens: 800, completionTokens: 250, totalTokens: 1050 });
+
+  const openaiUsage = api.extractTokenUsage('openai', {
+    usage: { prompt_tokens: 500, completion_tokens: 100, total_tokens: 600 },
+  });
+  assert.deepEqual({ ...openaiUsage }, { promptTokens: 500, completionTokens: 100, totalTokens: 600 });
+
+  // Graceful null when usage is absent or malformed
+  assert.equal(api.extractTokenUsage('custom', { choices: [] }), null);
+  assert.equal(api.extractTokenUsage('gemini', {}), null);
+  assert.equal(api.extractTokenUsage('anthropic', { usage: {} }), null);
+
+  // Accumulation + UI rendering + reset
+  const usageState = api.createTokenUsageState();
+  const tokenEl = getEl('token-usage');
+  api.renderTokenUsage(usageState);
+  assert.equal(tokenEl.classList.contains('hidden'), true, 'Token meter should stay hidden when no usage reported');
+
+  api.accumulateTokenUsage(usageState, geminiUsage);
+  api.accumulateTokenUsage(usageState, anthropicUsage);
+  api.accumulateTokenUsage(usageState, null);
+  assert.equal(usageState.promptTokens, 2000);
+  assert.equal(usageState.completionTokens, 550);
+  assert.equal(usageState.totalTokens, 2550);
+  assert.equal(usageState.requestsWithUsage, 2);
+
+  api.renderTokenUsage(usageState);
+  assert.equal(tokenEl.classList.contains('hidden'), false, 'Token meter should be visible after usage accumulation');
+  assert.equal(tokenEl.getAttribute('data-prompt-tokens'), '2000');
+  assert.equal(tokenEl.getAttribute('data-completion-tokens'), '550');
+  assert.equal(tokenEl.getAttribute('data-total-tokens'), '2550');
+  assert.ok(tokenEl.textContent.includes('2.6k') || tokenEl.textContent.includes('2.5k'), `Unexpected token summary: ${tokenEl.textContent}`);
+  assert.ok(tokenEl.title.includes('2,000') && tokenEl.title.includes('550') && tokenEl.title.includes('2,550'));
+
+  // Reset hides meter again
+  api.renderTokenUsage(api.createTokenUsageState());
+  assert.equal(tokenEl.classList.contains('hidden'), true, 'Token meter must hide on reset');
+  assert.equal(tokenEl.textContent, '');
+  assert.equal(tokenEl.getAttribute('data-total-tokens'), null);
+});
+
 const failedCount = results.filter((r) => !r.ok).length;
 console.log(`\nSummary: ${results.length - failedCount}/${results.length} checks passed.`);
 if (failedCount > 0) process.exit(1);
