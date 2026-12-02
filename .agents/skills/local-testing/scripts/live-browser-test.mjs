@@ -44,6 +44,10 @@ const CAPTURE_ISSUE16_ARG = process.argv.find((a) => a.startsWith('--capture-iss
 const CAPTURE_ISSUE16_DIR = CAPTURE_ISSUE16_ARG
   ? CAPTURE_ISSUE16_ARG.slice('--capture-issue16-dir='.length)
   : '';
+const CAPTURE_ISSUE19_ARG = process.argv.find((a) => a.startsWith('--capture-issue19-dir='));
+const CAPTURE_ISSUE19_DIR = CAPTURE_ISSUE19_ARG
+  ? CAPTURE_ISSUE19_ARG.slice('--capture-issue19-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -182,6 +186,9 @@ function startFixtureServer() {
     diagnostics: {},
     holdDiagnosticsMidRun: null,
     releaseDiagnosticsMidRun: null,
+    overlayUx: {},
+    overlayHolds: {},
+    overlayArrived: {},
   };
 
   const HOME_HTML = `<!doctype html>
@@ -279,6 +286,58 @@ function startFixtureServer() {
         throw new Error('DIAG_RUNTIME_BOOM token=supersecret123');
       }, 10);
       Promise.reject(new Error('DIAG_REJECTION_BOOM api_key=sk_live_999'));
+    });
+  </script>
+</body>
+</html>`;
+
+  const OVERLAY_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Overlay UX Fixture</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 0; padding: 56px 32px 48px; background: #f8fafc; color: #0f172a; min-height: 1800px; }
+    #top-nav-btn { position: fixed; top: 8px; left: 24px; padding: 6px 12px; border-radius: 8px; border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a; font-weight: 600; cursor: pointer; }
+    .hero { max-width: 820px; margin: 0 auto 24px; }
+    .hero h1 { margin: 0 0 8px; font-size: 24px; }
+    .hero p { margin: 0; color: #475569; font-size: 14px; }
+    .cards { max-width: 820px; margin: 0 auto 24px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .extract-card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
+    .extract-card strong { display: block; font-size: 13px; color: #334155; margin-bottom: 4px; }
+    .extract-card span { font-size: 18px; font-weight: 700; color: #0f172a; }
+    .controls { max-width: 820px; margin: 0 auto 24px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; display: flex; gap: 10px; align-items: center; }
+    #overlay-note-input { flex: 1; padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }
+    #overlay-apply-btn { padding: 8px 14px; border-radius: 8px; border: none; background: #2563eb; color: #ffffff; font-weight: 600; cursor: pointer; }
+    .lower-section { max-width: 820px; margin: 480px auto 0; padding: 24px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; }
+  </style>
+</head>
+<body>
+  <button id="top-nav-btn" type="button">Quick Filter</button>
+  <div class="hero">
+    <h1>BrowserPilot Live Dashboard</h1>
+    <p id="overlay-status">Ready for autonomous inspection and interaction.</p>
+  </div>
+  <div class="cards">
+    <div class="extract-card"><strong>Active Sessions</strong><span>1,284</span></div>
+    <div class="extract-card"><strong>Median Latency</strong><span>42 ms</span></div>
+    <div class="extract-card"><strong>Success Rate</strong><span>99.94%</span></div>
+    <div class="extract-card"><strong>Queue Depth</strong><span>7 tasks</span></div>
+  </div>
+  <div class="controls">
+    <input id="overlay-note-input" name="overlay_note" type="text" placeholder="Add review note..." />
+    <button id="overlay-apply-btn" type="button">Save Note</button>
+  </div>
+  <div class="lower-section">
+    <h2>Detailed Telemetry</h2>
+    <p>Scroll target section verifying directional scroll cues and viewport navigation.</p>
+  </div>
+  <script>
+    document.getElementById('top-nav-btn').addEventListener('click', () => {
+      document.getElementById('overlay-status').textContent = 'Quick Filter clicked';
+    });
+    document.getElementById('overlay-apply-btn').addEventListener('click', () => {
+      document.getElementById('overlay-status').textContent = 'Saved: ' + document.getElementById('overlay-note-input').value;
     });
   </script>
 </body>
@@ -519,6 +578,35 @@ function startFixtureServer() {
       );
     }
 
+    // Scenario N: Enhanced in-page agent overlay UX (Issue #19)
+    if (userPrompt.includes('[OVERLAY_UX]')) {
+      if (toolMsgs.length === 0) {
+        return toolCall('ov1', 'get_page_context', { includeText: true });
+      }
+      if (toolMsgs.length === 1) {
+        state.overlayUx.context = JSON.parse(toolMsgs[0].content);
+        return toolCall('ov2', 'extract_data', { selector: '.extract-card', limit: 10 });
+      }
+      if (toolMsgs.length === 2) {
+        state.overlayUx.extract = JSON.parse(toolMsgs[1].content);
+        const topBtn = state.overlayUx.context.elements.find((e) => e.text === 'Quick Filter');
+        return toolCall('ov3', 'click_element', { agentId: topBtn.id });
+      }
+      if (toolMsgs.length === 3) {
+        state.overlayUx.click = JSON.parse(toolMsgs[2].content);
+        const noteInput = state.overlayUx.context.elements.find((e) => e.name === 'overlay_note');
+        return toolCall('ov4', 'type_text', { agentId: noteInput.id, text: 'Verified overlay UX' });
+      }
+      if (toolMsgs.length === 4) {
+        state.overlayUx.type = JSON.parse(toolMsgs[3].content);
+        return toolCall('ov5', 'scroll_page', { direction: 'down', amount: 420 });
+      }
+      state.overlayUx.scroll = JSON.parse(toolMsgs[4].content);
+      return finalMsg(
+        'OVERLAY_UX_SUCCESS: verified SVG arrow cursor, scan sweep, extraction highlights, scroll cue, and HUD modes.',
+      );
+    }
+
     return finalMsg('OK');
   }
 
@@ -551,6 +639,10 @@ function startFixtureServer() {
         }
         if (userPrompt.includes('[DIAG_ENABLED]') && toolMsgs.length === 3 && state.holdDiagnosticsMidRun) {
           await state.holdDiagnosticsMidRun;
+        }
+        if (userPrompt.includes('[OVERLAY_UX]') && state.overlayHolds[toolMsgs.length]) {
+          state.overlayArrived[toolMsgs.length]?.();
+          await state.overlayHolds[toolMsgs.length];
         }
         if (state.slowToolDelayMs > 0) {
           await new Promise((r) => setTimeout(r, state.slowToolDelayMs));
@@ -589,6 +681,12 @@ function startFixtureServer() {
     if (req.url === '/diagnostics-fixture') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(DIAGNOSTICS_HTML);
+      return;
+    }
+
+    if (req.url === '/overlay-fixture') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(OVERLAY_HTML);
       return;
     }
 
@@ -948,6 +1046,31 @@ try {
         ),
       { label: 'CAPTCHA HITL banner' },
     );
+
+    // Verify in-page overlay switches to amber HITL mode while paused for human verification
+    const hitlOverlayMode = await waitFor(
+      () =>
+        cdp.eval(
+          pageSession,
+          `(() => {
+            const sr = document.getElementById('browserpilot-overlay-host')?.shadowRoot;
+            if (!sr) return null;
+            const o = sr.getElementById('overlay')?.getAttribute('data-mode');
+            const f = sr.getElementById('frame')?.getAttribute('data-mode');
+            const h = sr.getElementById('hud')?.getAttribute('data-mode');
+            return (o === 'hitl' && f === 'hitl' && h === 'hitl') ? { o, f, h } : null;
+          })()`,
+        ),
+      { label: 'in-page overlay hitl amber mode during CAPTCHA pause' },
+    );
+    assert.deepEqual(hitlOverlayMode, { o: 'hitl', f: 'hitl', h: 'hitl' });
+
+    if (CAPTURE_ISSUE19_DIR) {
+      await new Promise((r) => setTimeout(r, 650));
+      fs.mkdirSync(CAPTURE_ISSUE19_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, pageSession);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE19_DIR, 'frame-06-hitl.png'), Buffer.from(data, 'base64'));
+    }
 
     await cdp.eval(panelSession, `document.getElementById('hitl-cancel-btn').click()`);
     await waitFor(
@@ -1518,7 +1641,190 @@ try {
     assert.equal(afterClear.failedResourceCount, 0, 'clear: true must advance live resource cursor');
   });
 
-  // TEST 10: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
+  // TEST 10: Enhanced in-page agent overlay UX (Issue #19)
+  await test('Live Chrome: Issue #19 SVG arrow cursor, click ripple, scan sweep, extraction feedback, scroll cue, HUD modes & cleanup', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/overlay-fixture' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'Overlay UX Fixture'`),
+      { label: '/overlay-fixture load' },
+    );
+
+    const captureIssue19Frame = async (filename) => {
+      if (!CAPTURE_ISSUE19_DIR) return;
+      fs.mkdirSync(CAPTURE_ISSUE19_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, pageSession);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE19_DIR, filename), Buffer.from(data, 'base64'));
+    };
+
+    // Install a live observer on documentElement + overlay shadowRoot to deterministically record transient states
+    await cdp.eval(
+      pageSession,
+      `(() => {
+        window.__bpOverlayObs = {
+          hostMounted: false,
+          hasSvgCursor: false,
+          hasLegacyCursorDot: false,
+          allShadowNodesIgnored: true,
+          sawReadingMode: false,
+          sawActingMode: false,
+          sawScanSweep: false,
+          sawFrameScanning: false,
+          maxExtractBoxes: 0,
+          extractBoxesAllIgnored: true,
+          extractBadgeText: '',
+          sawClickRipple: false,
+          sawCursorClicking: false,
+          sawHighlightBelow: false,
+          sawTypingPulse: false,
+          sawScrollCueDown: false,
+          scrollCueText: '',
+        };
+        let shadowObsAttached = false;
+        const inspectShadow = (sr) => {
+          const rec = window.__bpOverlayObs;
+          rec.hostMounted = true;
+          const arrow = sr.getElementById('cursor-arrow');
+          const arrowPath = sr.getElementById('cursor-arrow-path');
+          if (arrow && arrow.tagName.toLowerCase() === 'svg' && arrowPath && arrowPath.tagName.toLowerCase() === 'path') {
+            rec.hasSvgCursor = true;
+          }
+          if (sr.getElementById('cursor-dot')) rec.hasLegacyCursorDot = true;
+          for (const el of sr.querySelectorAll('*')) {
+            if (el.getAttribute('data-browserpilot-ignore') !== 'true') {
+              rec.allShadowNodesIgnored = false;
+            }
+          }
+          const mode = sr.getElementById('overlay')?.getAttribute('data-mode');
+          if (mode === 'reading') rec.sawReadingMode = true;
+          if (mode === 'acting') rec.sawActingMode = true;
+          if (sr.getElementById('scan-sweep')?.getAttribute('data-active') === 'true') rec.sawScanSweep = true;
+          if (sr.getElementById('frame')?.getAttribute('data-scanning') === 'true') rec.sawFrameScanning = true;
+          const boxes = sr.querySelectorAll('#extract-layer .extract-box');
+          if (boxes.length > rec.maxExtractBoxes) rec.maxExtractBoxes = boxes.length;
+          for (const b of boxes) {
+            if (b.getAttribute('data-browserpilot-ignore') !== 'true') rec.extractBoxesAllIgnored = false;
+          }
+          const badge = sr.getElementById('extract-badge');
+          if (badge?.getAttribute('data-active') === 'true' && badge.textContent) {
+            rec.extractBadgeText = badge.textContent;
+          }
+          if (sr.getElementById('click-ripple')?.getAttribute('data-active') === 'true') rec.sawClickRipple = true;
+          if (sr.getElementById('cursor')?.getAttribute('data-clicking') === 'true') rec.sawCursorClicking = true;
+          if (sr.getElementById('highlight-tag')?.getAttribute('data-placement') === 'below') rec.sawHighlightBelow = true;
+          if (
+            sr.getElementById('cursor')?.getAttribute('data-typing') === 'true' &&
+            sr.getElementById('highlight')?.getAttribute('data-typing') === 'true'
+          ) {
+            rec.sawTypingPulse = true;
+          }
+          const sc = sr.getElementById('scroll-cue');
+          if (sc?.getAttribute('data-active') === 'true' && sc.getAttribute('data-direction') === 'down') {
+            rec.sawScrollCueDown = true;
+            rec.scrollCueText = sc.textContent || '';
+          }
+        };
+        const tryAttach = () => {
+          const host = document.getElementById('browserpilot-overlay-host');
+          if (!host || !host.shadowRoot || shadowObsAttached) return;
+          shadowObsAttached = true;
+          inspectShadow(host.shadowRoot);
+          const sObs = new MutationObserver(() => inspectShadow(host.shadowRoot));
+          sObs.observe(host.shadowRoot, { subtree: true, childList: true, attributes: true, characterData: true });
+        };
+        const docObs = new MutationObserver(tryAttach);
+        docObs.observe(document.documentElement, { childList: true, subtree: true });
+        tryAttach();
+      })()`,
+    );
+
+    // Set up per-turn holds when capturing frames so each animation state is captured live on screen
+    const releaseFns = {};
+    const arrivedPromises = {};
+    if (CAPTURE_ISSUE19_DIR) {
+      for (const turn of [1, 2, 3, 4, 5]) {
+        arrivedPromises[turn] = new Promise((resolve) => {
+          fixture.state.overlayArrived[turn] = resolve;
+        });
+        fixture.state.overlayHolds[turn] = new Promise((resolve) => {
+          releaseFns[turn] = resolve;
+        });
+      }
+    }
+
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[OVERLAY_UX] Inspect dashboard, extract cards, click quick filter, type note, and scroll down';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    try {
+      if (CAPTURE_ISSUE19_DIR) {
+        const frameMap = [
+          [1, 'frame-01-scan.png'],
+          [2, 'frame-02-extract.png'],
+          [3, 'frame-03-click.png'],
+          [4, 'frame-04-type.png'],
+          [5, 'frame-05-scroll.png'],
+        ];
+        for (const [turn, fname] of frameMap) {
+          await arrivedPromises[turn];
+          await new Promise((r) => setTimeout(r, 80));
+          await captureIssue19Frame(fname);
+          releaseFns[turn]?.();
+        }
+      }
+    } finally {
+      for (const turn of Object.keys(releaseFns)) releaseFns[turn]?.();
+      fixture.state.overlayHolds = {};
+      fixture.state.overlayArrived = {};
+    }
+
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('OVERLAY_UX_SUCCESS')`),
+      { timeoutMs: 15000, label: 'OVERLAY_UX_SUCCESS in chat log' },
+    );
+
+    const obs = await cdp.eval(pageSession, `window.__bpOverlayObs`);
+    assert.equal(obs.hostMounted, true, 'Overlay host must mount during run');
+    assert.equal(obs.hasSvgCursor, true, 'Overlay must render SVG #cursor-arrow + #cursor-arrow-path');
+    assert.equal(obs.hasLegacyCursorDot, false, 'Legacy #cursor-dot must not exist');
+    assert.equal(obs.allShadowNodesIgnored, true, 'Every Shadow DOM overlay node must carry data-browserpilot-ignore="true"');
+    assert.equal(obs.sawReadingMode, true, 'Overlay must enter reading mode for get_page_context / extract_data');
+    assert.equal(obs.sawActingMode, true, 'Overlay must enter acting mode for click_element / type_text / scroll_page');
+    assert.equal(obs.sawScanSweep, true, 'get_page_context must activate #scan-sweep');
+    assert.equal(obs.sawFrameScanning, true, 'get_page_context must set #frame data-scanning="true"');
+    assert.equal(obs.maxExtractBoxes, 4, `Expected 4 .extract-box highlights for 4 cards, got ${obs.maxExtractBoxes}`);
+    assert.equal(obs.extractBoxesAllIgnored, true, 'Every .extract-box must carry data-browserpilot-ignore="true"');
+    assert.equal(obs.extractBadgeText, 'Extracted 4 items', `Unexpected #extract-badge text: ${obs.extractBadgeText}`);
+    assert.equal(obs.sawClickRipple, true, 'click_element must trigger #click-ripple');
+    assert.equal(obs.sawCursorClicking, true, 'click_element must trigger #cursor data-clicking="true"');
+    assert.equal(obs.sawHighlightBelow, true, 'Near-top button must flip #highlight-tag to data-placement="below"');
+    assert.equal(obs.sawTypingPulse, true, 'type_text must trigger data-typing="true" on #cursor and #highlight');
+    assert.equal(obs.sawScrollCueDown, true, 'scroll_page down must trigger #scroll-cue data-direction="down"');
+    assert.ok(obs.scrollCueText.includes('Scrolling down'), `Unexpected #scroll-cue text: ${obs.scrollCueText}`);
+
+    // Verify page context did not index overlay UI, page actually scrolled, and overlay cleaned up after run end
+    assert.ok(
+      !JSON.stringify(fixture.state.overlayUx.context).includes('browserpilot-overlay-host'),
+      'Overlay host must never leak into get_page_context',
+    );
+    const postRun = await cdp.eval(
+      pageSession,
+      `({
+        hasOverlay: !!document.getElementById('browserpilot-overlay-host'),
+        scrollY: Math.round(window.scrollY),
+        noteValue: document.getElementById('overlay-note-input').value,
+      })`,
+    );
+    assert.equal(postRun.hasOverlay, false, 'Operating overlay must be completely removed after run end');
+    assert.ok(postRun.scrollY > 0, `Expected page to scroll down, got scrollY=${postRun.scrollY}`);
+    assert.equal(postRun.noteValue, 'Verified overlay UX', 'type_text must populate input value');
+  });
+
+  // TEST 11: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
   await test('Live Chrome: closing panel mid-run clears overlays on ALL pinned tabs via BROWSERPILOT_PIN_TABS', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(

@@ -87,11 +87,23 @@
     'hidden',
   ]);
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const MAX_EXTRACT_HIGHLIGHTS = 25;
+  const READING_TOOLS = new Set(['get_page_context', 'extract_data', 'get_page_diagnostics']);
+
   let overlayHost = null;
   let overlayShadow = null;
   let overlayRefs = null;
   let highlightTimer = null;
+  let clickDipTimer = null;
+  let clickRippleTimer = null;
+  let typingTimer = null;
+  let scanSweepTimer = null;
+  let extractTimer = null;
+  let scrollCueTimer = null;
+  let framePulseTimer = null;
   let operatingActive = false;
+  let currentOverlayMode = 'acting';
   let abortGeneration = 0;
   const abortListeners = new Set();
 
@@ -643,6 +655,90 @@
 
   purgeStaleOverlays();
 
+  function clearOverlayTimers() {
+    if (highlightTimer) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+    if (clickDipTimer) {
+      clearTimeout(clickDipTimer);
+      clickDipTimer = null;
+    }
+    if (clickRippleTimer) {
+      clearTimeout(clickRippleTimer);
+      clickRippleTimer = null;
+    }
+    if (typingTimer) {
+      clearTimeout(typingTimer);
+      typingTimer = null;
+    }
+    if (scanSweepTimer) {
+      clearTimeout(scanSweepTimer);
+      scanSweepTimer = null;
+    }
+    if (extractTimer) {
+      clearTimeout(extractTimer);
+      extractTimer = null;
+    }
+    if (scrollCueTimer) {
+      clearTimeout(scrollCueTimer);
+      scrollCueTimer = null;
+    }
+    if (framePulseTimer) {
+      clearTimeout(framePulseTimer);
+      framePulseTimer = null;
+    }
+  }
+
+  function normalizeOverlayMode(mode) {
+    const raw = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+    if (raw === 'reading') return 'reading';
+    if (raw === 'hitl' || raw === 'paused') return 'hitl';
+    return 'acting';
+  }
+
+  function getOverlayModeForTool(toolName) {
+    return READING_TOOLS.has(toolName) ? 'reading' : 'acting';
+  }
+
+  function createOverlayEl(tag, id) {
+    const el = document.createElement(tag);
+    if (id) el.id = id;
+    el.setAttribute('data-browserpilot-ignore', 'true');
+    return el;
+  }
+
+  function createOverlaySvgEl(tag, id) {
+    const el =
+      typeof document.createElementNS === 'function'
+        ? document.createElementNS(SVG_NS, tag)
+        : document.createElement(tag);
+    if (id) el.id = id;
+    el.setAttribute('data-browserpilot-ignore', 'true');
+    return el;
+  }
+
+  function removeAttrSafe(el, name) {
+    if (!el) return;
+    if (typeof el.removeAttribute === 'function') {
+      el.removeAttribute(name);
+    } else if (typeof el.setAttribute === 'function') {
+      el.setAttribute(name, '');
+    }
+  }
+
+  function clearNodeChildren(node) {
+    if (!node) return;
+    if (typeof node.replaceChildren === 'function') {
+      node.replaceChildren();
+    } else {
+      node.textContent = '';
+      if (Array.isArray(node.children)) {
+        node.children.length = 0;
+      }
+    }
+  }
+
   function ensureOverlayHost() {
     if (overlayHost && overlayHost.isConnected && overlayShadow && overlayRefs) {
       return overlayRefs;
@@ -664,6 +760,7 @@
     overlayShadow = overlayHost.attachShadow({ mode: 'open' });
 
     const styleEl = document.createElement('style');
+    styleEl.setAttribute('data-browserpilot-ignore', 'true');
     styleEl.textContent = `
       :host {
         all: initial !important;
@@ -675,28 +772,114 @@
       * {
         box-sizing: border-box;
       }
+      #overlay {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 1;
+        --bp-accent: #2563EB;
+        --bp-accent-rgb: 37, 99, 235;
+      }
+      #overlay[data-mode="reading"] {
+        --bp-accent: #0D9488;
+        --bp-accent-rgb: 13, 148, 136;
+      }
+      #overlay[data-mode="hitl"],
+      #overlay[data-mode="paused"] {
+        --bp-accent: #D97706;
+        --bp-accent-rgb: 217, 119, 6;
+      }
       #frame {
         position: fixed;
         inset: 0;
         pointer-events: none;
         z-index: 1;
-        box-shadow: inset 0 0 0 3px rgba(37, 99, 235, 0.88), inset 0 0 24px rgba(37, 99, 235, 0.18);
+        box-shadow: inset 0 0 0 3px rgba(var(--bp-accent-rgb), 0.88), inset 0 0 24px rgba(var(--bp-accent-rgb), 0.18);
+        transition: box-shadow 220ms ease;
+      }
+      #frame[data-activating="true"] {
+        animation: bp-frame-activate 520ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      #frame[data-scanning="true"] {
+        animation: bp-frame-scan 620ms ease;
+      }
+      #scan-sweep {
+        position: fixed;
+        left: 0;
+        right: 0;
+        top: 0;
+        height: 96px;
+        display: none;
+        pointer-events: none;
+        z-index: 2;
+        background: linear-gradient(
+          180deg,
+          rgba(13, 148, 136, 0) 0%,
+          rgba(13, 148, 136, 0.16) 55%,
+          rgba(13, 148, 136, 0.45) 94%,
+          rgba(13, 148, 136, 0) 100%
+        );
+        transform: translateY(-100%);
+      }
+      #scan-sweep[data-active="true"] {
+        display: block;
+        animation: bp-scan-sweep 600ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      }
+      #extract-layer {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 2;
+      }
+      .extract-box {
+        position: fixed;
+        pointer-events: none;
+        border-radius: 4px;
+        border: 1.5px solid rgba(13, 148, 136, 0.78);
+        background-color: rgba(13, 148, 136, 0.14);
+        animation: bp-extract-fade 750ms ease forwards;
+      }
+      #extract-badge {
+        position: fixed;
+        display: none;
+        pointer-events: none;
+        z-index: 4;
+        background-color: #0D9488;
+        color: #FFFFFF;
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.2;
+        padding: 4px 10px;
+        border-radius: 9999px;
+        border: 1.5px solid rgba(255, 255, 255, 0.9);
+        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.24);
+        white-space: nowrap;
+      }
+      #extract-badge[data-active="true"] {
+        display: inline-flex;
+        align-items: center;
+        animation: bp-badge-pop 750ms ease forwards;
       }
       #highlight {
         position: fixed;
         display: none;
-        border: 2px solid #2563EB;
+        border: 2px solid var(--bp-accent);
         border-radius: 6px;
-        background-color: rgba(37, 99, 235, 0.08);
+        background-color: rgba(var(--bp-accent-rgb), 0.08);
         pointer-events: none;
-        z-index: 2;
-        transition: opacity 150ms ease;
+        z-index: 3;
+        transition: opacity 150ms ease, border-color 180ms ease;
+      }
+      #highlight[data-typing="true"] {
+        box-shadow: 0 0 0 3px rgba(var(--bp-accent-rgb), 0.26), 0 0 14px rgba(var(--bp-accent-rgb), 0.24);
+        animation: bp-typing-glow 900ms ease-in-out infinite;
       }
       #highlight-tag {
         position: absolute;
         top: -22px;
         left: 0;
-        background-color: #2563EB;
+        background-color: var(--bp-accent);
         color: #FFFFFF;
         font-size: 11px;
         font-family: system-ui, -apple-system, sans-serif;
@@ -707,54 +890,149 @@
         white-space: nowrap;
         pointer-events: none;
       }
+      #click-ripple {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 36px;
+        height: 36px;
+        border-radius: 9999px;
+        border: 2px solid var(--bp-accent);
+        background-color: rgba(var(--bp-accent-rgb), 0.16);
+        display: none;
+        pointer-events: none;
+        z-index: 3;
+        transform: translate(-50%, -50%) scale(0.25);
+        opacity: 0;
+      }
+      #click-ripple[data-active="true"] {
+        display: block;
+        animation: bp-click-ripple 480ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      }
       #cursor {
         position: fixed;
         top: 0;
         left: 0;
         display: none;
-        z-index: 3;
+        z-index: 4;
         pointer-events: none;
-        transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+        will-change: transform;
+        transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
       }
-      #cursor-dot {
-        width: 12px;
-        height: 12px;
-        border-radius: 9999px;
-        background-color: #2563EB;
-        border: 2px solid #FFFFFF;
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+      #cursor-arrow {
+        display: block;
+        width: 22px;
+        height: 22px;
+        margin-left: -2px;
+        margin-top: -2px;
+        transform-origin: 2px 2px;
+        filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.35));
+        pointer-events: none;
+      }
+      #cursor-arrow-path {
+        fill: var(--bp-accent);
+      }
+      #cursor[data-clicking="true"] #cursor-arrow {
+        animation: bp-cursor-dip 240ms cubic-bezier(0.22, 1, 0.36, 1);
       }
       #cursor-caption {
-        margin-top: 4px;
-        margin-left: 8px;
-        background-color: #0F172A;
+        position: absolute;
+        top: 16px;
+        left: 14px;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        background-color: var(--bp-accent);
         color: #FFFFFF;
         font-size: 11px;
         font-family: system-ui, -apple-system, sans-serif;
+        font-weight: 600;
         line-height: 1.2;
-        padding: 2px 6px;
-        border-radius: 4px;
+        padding: 3px 9px;
+        border-radius: 9999px;
+        border: 1.5px solid rgba(255, 255, 255, 0.92);
+        box-shadow: 0 4px 12px rgba(15, 23, 42, 0.25);
         white-space: nowrap;
+        pointer-events: none;
+      }
+      #cursor-caption[data-align="left"] {
+        left: auto;
+        right: 10px;
+      }
+      #cursor-caption[data-valign="top"] {
+        top: auto;
+        bottom: 10px;
+      }
+      #cursor-typing-dots {
+        display: none;
+        letter-spacing: 1px;
+        font-weight: 700;
+        pointer-events: none;
+      }
+      #cursor[data-typing="true"] #cursor-typing-dots {
+        display: inline-block;
+        animation: bp-typing-dots 700ms ease-in-out infinite;
+      }
+      #scroll-cue {
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        display: none;
+        pointer-events: none;
+        z-index: 4;
+        background-color: rgba(15, 23, 42, 0.9);
+        color: #F8FAFC;
+        border: 1px solid rgba(var(--bp-accent-rgb), 0.72);
+        border-radius: 9999px;
+        padding: 7px 14px;
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.2;
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+        white-space: nowrap;
+      }
+      #scroll-cue[data-active="true"] {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        animation: bp-scroll-down 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      }
+      #scroll-cue[data-active="true"][data-direction="up"],
+      #scroll-cue[data-active="true"][data-direction="top"] {
+        animation-name: bp-scroll-up;
       }
       #hud {
         position: fixed;
         bottom: 16px;
         left: 50%;
         transform: translateX(-50%);
-        z-index: 4;
+        z-index: 5;
         display: flex;
         align-items: center;
         gap: 10px;
         padding: 8px 14px;
         background-color: rgba(15, 23, 42, 0.95);
         color: #F8FAFC;
-        border: 1px solid rgba(51, 65, 85, 0.9);
-        border-radius: 8px;
+        border: 1px solid rgba(var(--bp-accent-rgb), 0.6);
+        border-radius: 9999px;
         font-family: system-ui, -apple-system, sans-serif;
         font-size: 12px;
         line-height: 1.3;
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
         pointer-events: auto;
+        transition: border-color 220ms ease;
+      }
+      #hud-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 9999px;
+        flex-shrink: 0;
+        background-color: var(--bp-accent);
+        box-shadow: 0 0 0 0 rgba(var(--bp-accent-rgb), 0.65);
+        animation: bp-hud-pulse 1.6s ease-out infinite;
+        pointer-events: none;
       }
       #hud-text {
         font-weight: 600;
@@ -765,8 +1043,8 @@
         background-color: #DC2626;
         color: #FFFFFF;
         border: none;
-        border-radius: 5px;
-        padding: 4px 10px;
+        border-radius: 9999px;
+        padding: 4px 11px;
         font-family: inherit;
         font-size: 11px;
         font-weight: 600;
@@ -776,49 +1054,241 @@
       #stop-btn:hover {
         background-color: #B91C1C;
       }
+      @keyframes bp-frame-activate {
+        0% {
+          box-shadow: inset 0 0 0 5px rgba(var(--bp-accent-rgb), 1), inset 0 0 42px rgba(var(--bp-accent-rgb), 0.36);
+        }
+        100% {
+          box-shadow: inset 0 0 0 3px rgba(var(--bp-accent-rgb), 0.88), inset 0 0 24px rgba(var(--bp-accent-rgb), 0.18);
+        }
+      }
+      @keyframes bp-frame-scan {
+        0% {
+          box-shadow: inset 0 0 0 3px rgba(13, 148, 136, 0.85), inset 0 0 24px rgba(13, 148, 136, 0.18);
+        }
+        50% {
+          box-shadow: inset 0 0 0 4px rgba(13, 148, 136, 1), inset 0 0 36px rgba(13, 148, 136, 0.32);
+        }
+        100% {
+          box-shadow: inset 0 0 0 3px rgba(13, 148, 136, 0.88), inset 0 0 24px rgba(13, 148, 136, 0.18);
+        }
+      }
+      @keyframes bp-scan-sweep {
+        0% {
+          transform: translateY(-96px);
+          opacity: 0.95;
+        }
+        85% {
+          opacity: 0.85;
+        }
+        100% {
+          transform: translateY(100vh);
+          opacity: 0;
+        }
+      }
+      @keyframes bp-extract-fade {
+        0% {
+          opacity: 0;
+        }
+        18% {
+          opacity: 1;
+        }
+        75% {
+          opacity: 1;
+        }
+        100% {
+          opacity: 0;
+        }
+      }
+      @keyframes bp-badge-pop {
+        0% {
+          opacity: 0;
+          transform: translateY(4px) scale(0.94);
+        }
+        18% {
+          opacity: 1;
+          transform: translateY(0) scale(1);
+        }
+        80% {
+          opacity: 1;
+          transform: translateY(0) scale(1);
+        }
+        100% {
+          opacity: 0;
+          transform: translateY(-4px) scale(0.98);
+        }
+      }
+      @keyframes bp-cursor-dip {
+        0% {
+          transform: scale(1);
+        }
+        40% {
+          transform: scale(0.86);
+        }
+        100% {
+          transform: scale(1);
+        }
+      }
+      @keyframes bp-click-ripple {
+        0% {
+          transform: translate(-50%, -50%) scale(0.25);
+          opacity: 0.88;
+        }
+        100% {
+          transform: translate(-50%, -50%) scale(1.85);
+          opacity: 0;
+        }
+      }
+      @keyframes bp-typing-glow {
+        0%, 100% {
+          box-shadow: 0 0 0 2px rgba(var(--bp-accent-rgb), 0.2), 0 0 10px rgba(var(--bp-accent-rgb), 0.16);
+        }
+        50% {
+          box-shadow: 0 0 0 4px rgba(var(--bp-accent-rgb), 0.34), 0 0 18px rgba(var(--bp-accent-rgb), 0.32);
+        }
+      }
+      @keyframes bp-typing-dots {
+        0%, 100% {
+          opacity: 0.35;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+      @keyframes bp-scroll-down {
+        0% {
+          opacity: 0;
+          transform: translate(-50%, -62%);
+        }
+        20% {
+          opacity: 1;
+          transform: translate(-50%, -50%);
+        }
+        80% {
+          opacity: 1;
+          transform: translate(-50%, -44%);
+        }
+        100% {
+          opacity: 0;
+          transform: translate(-50%, -36%);
+        }
+      }
+      @keyframes bp-scroll-up {
+        0% {
+          opacity: 0;
+          transform: translate(-50%, -38%);
+        }
+        20% {
+          opacity: 1;
+          transform: translate(-50%, -50%);
+        }
+        80% {
+          opacity: 1;
+          transform: translate(-50%, -56%);
+        }
+        100% {
+          opacity: 0;
+          transform: translate(-50%, -64%);
+        }
+      }
+      @keyframes bp-hud-pulse {
+        0% {
+          box-shadow: 0 0 0 0 rgba(var(--bp-accent-rgb), 0.65);
+        }
+        70% {
+          box-shadow: 0 0 0 6px rgba(var(--bp-accent-rgb), 0);
+        }
+        100% {
+          box-shadow: 0 0 0 0 rgba(var(--bp-accent-rgb), 0);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #frame,
+        #scan-sweep,
+        .extract-box,
+        #extract-badge,
+        #highlight,
+        #click-ripple,
+        #cursor,
+        #cursor-arrow,
+        #cursor-typing-dots,
+        #scroll-cue,
+        #hud,
+        #hud-dot {
+          animation: none !important;
+          transition: none !important;
+        }
+        #scan-sweep[data-active="true"] {
+          transform: translateY(0);
+          opacity: 0.3;
+        }
+        #click-ripple[data-active="true"] {
+          transform: translate(-50%, -50%) scale(1);
+          opacity: 0.7;
+        }
+      }
     `;
 
-    const frame = document.createElement('div');
-    frame.id = 'frame';
-    frame.setAttribute('data-browserpilot-ignore', 'true');
+    const overlay = createOverlayEl('div', 'overlay');
+    overlay.setAttribute('data-mode', currentOverlayMode);
 
-    const highlight = document.createElement('div');
-    highlight.id = 'highlight';
-    highlight.setAttribute('data-browserpilot-ignore', 'true');
+    const frame = createOverlayEl('div', 'frame');
+    frame.setAttribute('data-mode', currentOverlayMode);
 
-    const highlightTag = document.createElement('div');
-    highlightTag.id = 'highlight-tag';
-    highlightTag.setAttribute('data-browserpilot-ignore', 'true');
+    const scanSweep = createOverlayEl('div', 'scan-sweep');
+    const extractLayer = createOverlayEl('div', 'extract-layer');
+    const extractBadge = createOverlayEl('div', 'extract-badge');
+
+    const highlight = createOverlayEl('div', 'highlight');
+    const highlightTag = createOverlayEl('div', 'highlight-tag');
+    highlightTag.setAttribute('data-placement', 'above');
     highlight.appendChild(highlightTag);
 
-    const cursor = document.createElement('div');
-    cursor.id = 'cursor';
-    cursor.setAttribute('data-browserpilot-ignore', 'true');
+    const clickRipple = createOverlayEl('div', 'click-ripple');
 
-    const cursorDot = document.createElement('div');
-    cursorDot.id = 'cursor-dot';
-    cursorDot.setAttribute('data-browserpilot-ignore', 'true');
+    const cursor = createOverlayEl('div', 'cursor');
+    const cursorArrow = createOverlaySvgEl('svg', 'cursor-arrow');
+    cursorArrow.setAttribute('width', '22');
+    cursorArrow.setAttribute('height', '22');
+    cursorArrow.setAttribute('viewBox', '0 0 24 24');
+    cursorArrow.setAttribute('aria-hidden', 'true');
 
-    const cursorCaption = document.createElement('div');
-    cursorCaption.id = 'cursor-caption';
-    cursorCaption.setAttribute('data-browserpilot-ignore', 'true');
+    const cursorArrowPath = createOverlaySvgEl('path', 'cursor-arrow-path');
+    cursorArrowPath.setAttribute('d', 'M2 2L19 10.5L11.8 12.6L8.8 20L2 2Z');
+    cursorArrowPath.setAttribute('fill', '#2563EB');
+    cursorArrowPath.setAttribute('stroke', '#FFFFFF');
+    cursorArrowPath.setAttribute('stroke-width', '1.8');
+    cursorArrowPath.setAttribute('stroke-linejoin', 'round');
+    cursorArrow.appendChild(cursorArrowPath);
 
-    cursor.appendChild(cursorDot);
+    const cursorCaption = createOverlayEl('div', 'cursor-caption');
+    cursorCaption.setAttribute('data-align', 'right');
+    cursorCaption.setAttribute('data-valign', 'bottom');
+
+    const cursorCaptionText = createOverlayEl('span', 'cursor-caption-text');
+    const cursorTypingDots = createOverlayEl('span', 'cursor-typing-dots');
+    cursorTypingDots.setAttribute('aria-hidden', 'true');
+    cursorTypingDots.textContent = '•••';
+
+    cursorCaption.appendChild(cursorCaptionText);
+    cursorCaption.appendChild(cursorTypingDots);
+
+    cursor.appendChild(cursorArrow);
     cursor.appendChild(cursorCaption);
 
-    const hud = document.createElement('div');
-    hud.id = 'hud';
-    hud.setAttribute('data-browserpilot-ignore', 'true');
+    const scrollCue = createOverlayEl('div', 'scroll-cue');
 
-    const hudText = document.createElement('span');
-    hudText.id = 'hud-text';
-    hudText.setAttribute('data-browserpilot-ignore', 'true');
+    const hud = createOverlayEl('div', 'hud');
+    hud.setAttribute('data-mode', currentOverlayMode);
 
-    const stopBtn = document.createElement('button');
-    stopBtn.id = 'stop-btn';
+    const hudDot = createOverlayEl('span', 'hud-dot');
+    hudDot.setAttribute('aria-hidden', 'true');
+
+    const hudText = createOverlayEl('span', 'hud-text');
+
+    const stopBtn = createOverlayEl('button', 'stop-btn');
     stopBtn.type = 'button';
     stopBtn.textContent = 'Stop';
-    stopBtn.setAttribute('data-browserpilot-ignore', 'true');
     stopBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       setOperatingOverlay(false, '');
@@ -832,38 +1302,82 @@
       }
     });
 
+    hud.appendChild(hudDot);
     hud.appendChild(hudText);
     hud.appendChild(stopBtn);
 
+    overlay.appendChild(frame);
+    overlay.appendChild(scanSweep);
+    overlay.appendChild(extractLayer);
+    overlay.appendChild(extractBadge);
+    overlay.appendChild(highlight);
+    overlay.appendChild(clickRipple);
+    overlay.appendChild(cursor);
+    overlay.appendChild(scrollCue);
+    overlay.appendChild(hud);
+
     overlayShadow.appendChild(styleEl);
-    overlayShadow.appendChild(frame);
-    overlayShadow.appendChild(highlight);
-    overlayShadow.appendChild(cursor);
-    overlayShadow.appendChild(hud);
+    overlayShadow.appendChild(overlay);
 
     mountTarget.appendChild(overlayHost);
 
     overlayRefs = {
+      overlay,
       frame,
+      scanSweep,
+      extractLayer,
+      extractBadge,
       hud,
+      hudDot,
       hudText,
       cursor,
+      cursorArrow,
+      cursorArrowPath,
       cursorCaption,
+      cursorCaptionText,
+      cursorTypingDots,
+      clickRipple,
+      scrollCue,
       highlight,
       highlightTag,
     };
     return overlayRefs;
   }
 
-  function setOperatingOverlay(active, actionText) {
+  function setOverlayMode(mode) {
+    currentOverlayMode = normalizeOverlayMode(mode);
+    if (!overlayRefs) return;
+    if (overlayRefs.overlay) overlayRefs.overlay.setAttribute('data-mode', currentOverlayMode);
+    if (overlayRefs.frame) overlayRefs.frame.setAttribute('data-mode', currentOverlayMode);
+    if (overlayRefs.hud) overlayRefs.hud.setAttribute('data-mode', currentOverlayMode);
+  }
+
+  function triggerFramePulse(attrName, durationMs) {
+    if (!operatingActive || !overlayRefs || !overlayRefs.frame) return;
+    const frame = overlayRefs.frame;
+    if (framePulseTimer) {
+      clearTimeout(framePulseTimer);
+      framePulseTimer = null;
+    }
+    removeAttrSafe(frame, 'data-activating');
+    removeAttrSafe(frame, 'data-scanning');
+    void frame.offsetWidth;
+    frame.setAttribute(attrName, 'true');
+    framePulseTimer = setTimeout(() => {
+      if (overlayRefs && overlayRefs.frame) {
+        removeAttrSafe(overlayRefs.frame, attrName);
+      }
+      framePulseTimer = null;
+    }, durationMs);
+  }
+
+  function setOperatingOverlay(active, actionText, mode) {
     if (!active) {
       operatingActive = false;
+      currentOverlayMode = 'acting';
+      clearOverlayTimers();
       triggerAbort();
       setDiagnosticsCapture(false, true);
-      if (highlightTimer) {
-        clearTimeout(highlightTimer);
-        highlightTimer = null;
-      }
       if (overlayHost) {
         overlayHost.remove();
         overlayHost = null;
@@ -874,34 +1388,105 @@
       return;
     }
 
+    const wasActive = operatingActive;
     operatingActive = true;
+    if (typeof mode === 'string' && mode.trim()) {
+      currentOverlayMode = normalizeOverlayMode(mode);
+    }
     const refs = ensureOverlayHost();
-    if (refs && refs.hudText) {
-      refs.hudText.textContent =
-        'BrowserPilot is operating on this tab' + (actionText ? ' · ' + actionText : '');
+    if (refs) {
+      setOverlayMode(currentOverlayMode);
+      if (refs.hudText) {
+        refs.hudText.textContent =
+          'BrowserPilot is operating on this tab' + (actionText ? ' · ' + actionText : '');
+      }
+      if (!wasActive) {
+        triggerFramePulse('data-activating', 520);
+      }
     }
   }
 
-  function moveVirtualCursor(el, label) {
+  function moveVirtualCursor(el, label, options = {}) {
     if (!operatingActive || !overlayRefs) return;
     const rect = el.getBoundingClientRect();
-    const x = Math.round(rect.left + rect.width * 0.5);
-    const y = Math.round(rect.top + rect.height * 0.5);
-    overlayRefs.cursor.style.display = 'block';
-    overlayRefs.cursor.style.transform = 'translate3d(' + x + 'px, ' + y + 'px, 0)';
-    overlayRefs.cursorCaption.textContent = label;
+    const vw = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1280;
+    const vh = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
+
+    const rawX = Math.round(rect.left + rect.width * 0.5);
+    const rawY = Math.round(rect.top + rect.height * 0.5);
+    const x = Math.min(Math.max(rawX, 4), Math.max(4, vw - 4));
+    const y = Math.min(Math.max(rawY, 4), Math.max(4, vh - 4));
+
+    const { cursor, cursorCaption, cursorCaptionText, clickRipple } = overlayRefs;
+    cursor.style.display = 'block';
+    cursor.style.transform = 'translate3d(' + x + 'px, ' + y + 'px, 0)';
+    cursorCaptionText.textContent = label;
+    cursorCaption.setAttribute('data-align', x > vw - 160 ? 'left' : 'right');
+    cursorCaption.setAttribute('data-valign', y > vh - 60 ? 'top' : 'bottom');
+
+    if (typingTimer) {
+      clearTimeout(typingTimer);
+      typingTimer = null;
+    }
+    if (options.typing) {
+      cursor.setAttribute('data-typing', 'true');
+      typingTimer = setTimeout(() => {
+        if (overlayRefs) {
+          removeAttrSafe(overlayRefs.cursor, 'data-typing');
+          removeAttrSafe(overlayRefs.highlight, 'data-typing');
+        }
+        typingTimer = null;
+      }, 1100);
+    } else {
+      removeAttrSafe(cursor, 'data-typing');
+    }
+
+    if (options.clicking) {
+      if (clickDipTimer) {
+        clearTimeout(clickDipTimer);
+        clickDipTimer = null;
+      }
+      removeAttrSafe(cursor, 'data-clicking');
+      void cursor.offsetWidth;
+      cursor.setAttribute('data-clicking', 'true');
+      clickDipTimer = setTimeout(() => {
+        if (overlayRefs && overlayRefs.cursor) {
+          removeAttrSafe(overlayRefs.cursor, 'data-clicking');
+        }
+        clickDipTimer = null;
+      }, 260);
+
+      if (clickRipple) {
+        if (clickRippleTimer) {
+          clearTimeout(clickRippleTimer);
+          clickRippleTimer = null;
+        }
+        clickRipple.style.left = x + 'px';
+        clickRipple.style.top = y + 'px';
+        removeAttrSafe(clickRipple, 'data-active');
+        void clickRipple.offsetWidth;
+        clickRipple.setAttribute('data-active', 'true');
+        clickRippleTimer = setTimeout(() => {
+          if (overlayRefs && overlayRefs.clickRipple) {
+            removeAttrSafe(overlayRefs.clickRipple, 'data-active');
+          }
+          clickRippleTimer = null;
+        }, 480);
+      }
+    }
   }
 
-  function showHighlight(el, label) {
+  function showHighlight(el, label, options = {}) {
     if (!operatingActive || !overlayRefs) return;
     if (highlightTimer) {
       clearTimeout(highlightTimer);
       highlightTimer = null;
     }
 
-    moveVirtualCursor(el, label);
+    moveVirtualCursor(el, label, options);
 
     const rect = el.getBoundingClientRect();
+    const vh = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
     const top = rect.top - 3;
     const left = rect.left - 3;
     const width = Math.max(rect.width + 6, 4);
@@ -914,27 +1499,162 @@
     highlight.style.height = height + 'px';
     highlight.style.display = 'block';
 
-    // Keep highlight label clamped inside the viewport (viewport top >= 4px)
+    if (options.typing) {
+      highlight.setAttribute('data-typing', 'true');
+    } else {
+      removeAttrSafe(highlight, 'data-typing');
+    }
+
+    // Auto-flip highlight tag below the element when rect.top < 28 so it never clips off-screen
     let tagTop;
-    if (top - 22 >= 4) {
+    let placement;
+    if (rect.top >= 28) {
       tagTop = -22;
-    } else if (top + height + 24 <= window.innerHeight && top + height + 2 >= 4) {
+      placement = 'above';
+    } else if (top + height + 24 <= vh && top + height + 2 >= 4) {
       tagTop = height + 2;
+      placement = 'below';
     } else {
       tagTop = Math.max(4 - top, 2);
+      placement = 'below';
     }
     const tagLeft = Math.max(0, 4 - left);
 
     highlightTag.style.top = Math.round(tagTop) + 'px';
     highlightTag.style.left = Math.round(tagLeft) + 'px';
+    highlightTag.setAttribute('data-placement', placement);
     highlightTag.textContent = label;
 
     highlightTimer = setTimeout(() => {
       if (overlayRefs && overlayRefs.highlight) {
         overlayRefs.highlight.style.display = 'none';
+        removeAttrSafe(overlayRefs.highlight, 'data-typing');
       }
       highlightTimer = null;
     }, 1400);
+  }
+
+  function showScanSweep() {
+    if (!operatingActive || !overlayRefs) return;
+    setOverlayMode('reading');
+    triggerFramePulse('data-scanning', 620);
+
+    const { scanSweep } = overlayRefs;
+    if (!scanSweep) return;
+    if (scanSweepTimer) {
+      clearTimeout(scanSweepTimer);
+      scanSweepTimer = null;
+    }
+    removeAttrSafe(scanSweep, 'data-active');
+    void scanSweep.offsetWidth;
+    scanSweep.setAttribute('data-active', 'true');
+    scanSweepTimer = setTimeout(() => {
+      if (overlayRefs && overlayRefs.scanSweep) {
+        removeAttrSafe(overlayRefs.scanSweep, 'data-active');
+      }
+      scanSweepTimer = null;
+    }, 600);
+  }
+
+  function showExtractionFeedback(matchedNodes, count) {
+    if (!operatingActive || !overlayRefs) return;
+    setOverlayMode('reading');
+
+    const { extractLayer, extractBadge } = overlayRefs;
+    if (!extractLayer || !extractBadge) return;
+
+    if (extractTimer) {
+      clearTimeout(extractTimer);
+      extractTimer = null;
+    }
+
+    clearNodeChildren(extractLayer);
+
+    const vw = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1280;
+    const vh = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
+
+    let rendered = 0;
+    let firstRect = null;
+    if (Array.isArray(matchedNodes)) {
+      for (let i = 0; i < matchedNodes.length && rendered < MAX_EXTRACT_HIGHLIGHTS; i++) {
+        const node = matchedNodes[i];
+        if (!node || typeof node.getBoundingClientRect !== 'function') continue;
+        if (!isVisible(node)) continue;
+        const r = node.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
+
+        const box = createOverlayEl('div');
+        box.setAttribute('class', 'extract-box');
+        box.style.top = Math.round(r.top - 2) + 'px';
+        box.style.left = Math.round(r.left - 2) + 'px';
+        box.style.width = Math.max(Math.round(r.width + 4), 4) + 'px';
+        box.style.height = Math.max(Math.round(r.height + 4), 4) + 'px';
+        extractLayer.appendChild(box);
+        if (!firstRect) firstRect = r;
+        rendered += 1;
+      }
+    }
+
+    const itemCount = typeof count === 'number' ? count : 0;
+    extractBadge.textContent =
+      'Extracted ' + itemCount + (itemCount === 1 ? ' item' : ' items');
+
+    if (firstRect) {
+      const badgeTop = Math.min(Math.max(Math.round(firstRect.top - 28), 10), Math.max(10, vh - 40));
+      const badgeLeft = Math.min(Math.max(Math.round(firstRect.left), 10), Math.max(10, vw - 160));
+      extractBadge.style.top = badgeTop + 'px';
+      extractBadge.style.left = badgeLeft + 'px';
+      extractBadge.style.transform = '';
+    } else {
+      extractBadge.style.top = '16px';
+      extractBadge.style.left = '50%';
+      extractBadge.style.transform = 'translateX(-50%)';
+    }
+
+    removeAttrSafe(extractBadge, 'data-active');
+    void extractBadge.offsetWidth;
+    extractBadge.setAttribute('data-active', 'true');
+
+    extractTimer = setTimeout(() => {
+      if (overlayRefs) {
+        clearNodeChildren(overlayRefs.extractLayer);
+        removeAttrSafe(overlayRefs.extractBadge, 'data-active');
+      }
+      extractTimer = null;
+    }, 750);
+  }
+
+  function showScrollCue(direction, targetLabel) {
+    if (!operatingActive || !overlayRefs || !overlayRefs.scrollCue) return;
+    setOverlayMode('acting');
+
+    const { scrollCue } = overlayRefs;
+    if (scrollCueTimer) {
+      clearTimeout(scrollCueTimer);
+      scrollCueTimer = null;
+    }
+
+    const labels = {
+      down: '↓ Scrolling down',
+      up: '↑ Scrolling up',
+      top: '⤒ Scrolling to top',
+      bottom: '⤓ Scrolling to bottom',
+      element: '↕ Scrolling to ' + (targetLabel || 'element'),
+    };
+    const dir = labels[direction] ? direction : 'down';
+    scrollCue.textContent = labels[dir];
+    scrollCue.setAttribute('data-direction', dir);
+    removeAttrSafe(scrollCue, 'data-active');
+    void scrollCue.offsetWidth;
+    scrollCue.setAttribute('data-active', 'true');
+
+    scrollCueTimer = setTimeout(() => {
+      if (overlayRefs && overlayRefs.scrollCue) {
+        removeAttrSafe(overlayRefs.scrollCue, 'data-active');
+      }
+      scrollCueTimer = null;
+    }, 700);
   }
 
   function isActiveCaptchaWidget(node) {
@@ -1423,6 +2143,7 @@
 
     switch (toolName) {
       case 'get_page_context':
+        showScanSweep();
         return capturePageContext(args.includeText !== false);
 
       case 'click_element': {
@@ -1446,7 +2167,8 @@
         }
         const settled = await scrollIntoViewAndSettle(el, actionGen);
         if (!settled || isAborted()) return abortResult();
-        showHighlight(el, 'Click ' + (args.agentId || 'target'));
+        setOverlayMode('acting');
+        showHighlight(el, 'Click ' + (args.agentId || 'target'), { clicking: true });
         const text = cleanText(el.innerText || el.textContent, 80);
         dispatchClickSequence(el);
         return { ok: true, clicked: args.agentId || args.selector, text };
@@ -1500,7 +2222,8 @@
         const settled = await scrollIntoViewAndSettle(el, actionGen);
         if (!settled || isAborted()) return abortResult();
 
-        showHighlight(el, 'Type');
+        setOverlayMode('acting');
+        showHighlight(el, 'Type', { typing: true });
         if (typeof el.focus === 'function') {
           try {
             el.focus();
@@ -1622,6 +2345,7 @@
         const settled = await scrollIntoViewAndSettle(el, actionGen);
         if (!settled || isAborted()) return abortResult();
 
+        setOverlayMode('acting');
         showHighlight(el, 'Select');
         if (typeof el.focus === 'function') {
           try {
@@ -1655,13 +2379,16 @@
           targetEl = findEl(args.agentId);
           if (!targetEl) return { ok: false, error: 'Element not found.' };
           if (!hasDirection) {
+            showScrollCue('element', args.agentId);
             const settled = await scrollIntoViewAndSettle(targetEl, actionGen);
             if (!settled || isAborted()) return abortResult();
+            showHighlight(targetEl, 'Scroll ' + args.agentId);
             return { ok: true, scrolledTo: args.agentId };
           }
         }
 
         const effectiveDirection = direction || 'down';
+        showScrollCue(effectiveDirection);
         const rawAmt = args.amount !== undefined && args.amount !== null ? Number(args.amount) : 420;
         const amt = Number.isFinite(rawAmt) && rawAmt > 0 ? Math.min(Math.round(rawAmt), 5000) : 420;
 
@@ -1718,15 +2445,19 @@
         }
 
         const items = [];
+        const matchedNodes = [];
         for (let i = 0; i < allMatches.length && items.length < limit; i++) {
           const m = allMatches[i];
           if (isIgnoredNode(m)) continue;
           if (isCaptchaElement(m)) continue;
+          matchedNodes.push(m);
           items.push({
             tag: m.tagName.toLowerCase(),
             text: cleanText(m.innerText || m.textContent, 240),
           });
         }
+
+        showExtractionFeedback(matchedNodes, items.length);
 
         return {
           ok: true,
@@ -1746,6 +2477,7 @@
       }
 
       case 'get_page_diagnostics':
+        setOverlayMode('reading');
         return capturePageDiagnostics(Boolean(args.clear), args._mainWorldDiagnostics || null);
 
       default:
@@ -1760,7 +2492,7 @@
     }
     if (msg?.type === 'BROWSERPILOT_OPERATING_UI') {
       const active = Boolean(msg.active);
-      setOperatingOverlay(active, msg.actionText || '');
+      setOperatingOverlay(active, msg.actionText || '', msg.mode);
       if (active && typeof msg.diagnosticsEnabled === 'boolean') {
         setDiagnosticsCapture(msg.diagnosticsEnabled, Boolean(msg.resetDiagnostics));
       }
@@ -1768,7 +2500,7 @@
       return;
     }
     if (msg?.type === 'BROWSERPILOT_DOM_ACTION') {
-      setOperatingOverlay(true, msg.toolName);
+      setOperatingOverlay(true, msg.toolName, getOverlayModeForTool(msg.toolName));
       const actionGen = abortGeneration;
       executeAction(msg.toolName, msg.args || {}, actionGen)
         .then(sendResponse)
