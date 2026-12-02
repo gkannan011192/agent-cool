@@ -340,13 +340,83 @@
     };
   }
 
-  function capturePageDiagnostics(clear = false) {
+  function sanitizeMainWorldEntry(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const ts = typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp) ? raw.timestamp : Date.now();
+    if (raw.kind === 'resource_error') {
+      const tag = String(raw.tag || 'resource').toLowerCase();
+      return {
+        kind: 'resource_error',
+        tag,
+        url: sanitizeDiagnosticsUrl(raw.url || ''),
+        message: sanitizeDiagnosticsText(raw.message || 'Failed to load <' + tag + '> resource', 300),
+        timestamp: ts,
+      };
+    }
+    if (raw.kind === 'unhandled_rejection') {
+      return {
+        kind: 'unhandled_rejection',
+        message: sanitizeDiagnosticsText(raw.message || 'Unhandled promise rejection', 300),
+        timestamp: ts,
+      };
+    }
+    return {
+      kind: 'runtime_error',
+      message: sanitizeDiagnosticsText(raw.message || 'Uncaught runtime error', 300),
+      source: sanitizeDiagnosticsUrl(raw.source || ''),
+      line: typeof raw.line === 'number' && raw.line > 0 ? raw.line : null,
+      column: typeof raw.column === 'number' && raw.column > 0 ? raw.column : null,
+      timestamp: ts,
+    };
+  }
+
+  function mergeDiagnosticEntries(isolatedEntries, mainEntries, isolatedDropped, mainDropped) {
+    const combined = [];
+    for (let i = 0; i < mainEntries.length; i++) {
+      const clean = sanitizeMainWorldEntry(mainEntries[i]);
+      if (clean) combined.push(clean);
+    }
+    for (let i = 0; i < isolatedEntries.length; i++) {
+      const entry = isolatedEntries[i];
+      if (!entry) continue;
+      // Avoid duplicate resource_error entries observed in both MAIN and ISOLATED worlds
+      const isDup = combined.some(
+        (existing) =>
+          existing.kind === entry.kind &&
+          existing.message === entry.message &&
+          (existing.url || existing.source || '') === (entry.url || entry.source || '') &&
+          Math.abs((existing.timestamp || 0) - (entry.timestamp || 0)) <= 500
+      );
+      if (!isDup) combined.push(entry);
+    }
+    combined.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    const overflow = Math.max(0, combined.length - MAX_DIAGNOSTIC_ENTRIES);
+    const bounded = overflow > 0 ? combined.slice(-MAX_DIAGNOSTIC_ENTRIES) : combined;
+    return {
+      entries: bounded,
+      droppedCount: (isolatedDropped || 0) + (mainDropped || 0) + overflow,
+    };
+  }
+
+  function capturePageDiagnostics(clear = false, mainWorldDiagnostics = null) {
     if (!diagnosticsCaptureActive) {
       setDiagnosticsCapture(true, false);
     }
 
-    const runtimeErrors = diagnosticsBuffer.slice();
-    const droppedErrors = diagnosticsDroppedCount;
+    const isolatedErrors = diagnosticsBuffer.slice();
+    const isolatedDropped = diagnosticsDroppedCount;
+    const mainEntries = Array.isArray(mainWorldDiagnostics?.entries)
+      ? mainWorldDiagnostics.entries
+      : [];
+    const mainDropped =
+      typeof mainWorldDiagnostics?.droppedCount === 'number' ? mainWorldDiagnostics.droppedCount : 0;
+
+    const merged = mergeDiagnosticEntries(
+      isolatedErrors,
+      mainEntries,
+      isolatedDropped,
+      mainDropped
+    );
     const resources = collectFailedResources();
 
     if (clear) {
@@ -358,11 +428,11 @@
     return {
       ok: true,
       url: sanitizeDiagnosticsUrl(window.location?.href || ''),
-      captureActive: diagnosticsCaptureActive,
+      captureActive: diagnosticsCaptureActive || Boolean(mainWorldDiagnostics?.active),
       cleared: Boolean(clear),
-      errorCount: runtimeErrors.length,
-      droppedErrorCount: droppedErrors,
-      errors: runtimeErrors,
+      errorCount: merged.entries.length,
+      droppedErrorCount: merged.droppedCount,
+      errors: merged.entries,
       failedResourceCount: resources.entries.length,
       failedResources: resources.entries,
       resourceStatusSupported: resources.statusSupported,
@@ -1676,7 +1746,7 @@
       }
 
       case 'get_page_diagnostics':
-        return capturePageDiagnostics(Boolean(args.clear));
+        return capturePageDiagnostics(Boolean(args.clear), args._mainWorldDiagnostics || null);
 
       default:
         return { ok: false, error: 'Unsupported tool: ' + toolName };

@@ -810,7 +810,7 @@ async function execTabTool(toolName, args, tabId, runContext) {
 }
 
 function setTabOperating(active, actionText, tabId, options = null) {
-  if (typeof tabId !== 'number') return;
+  if (typeof tabId !== 'number') return Promise.resolve();
   try {
     const payload = {
       type: 'BROWSERPILOT_SET_OPERATING',
@@ -824,8 +824,10 @@ function setTabOperating(active, actionText, tabId, options = null) {
     if (active && options?.resetDiagnostics === true) {
       payload.resetDiagnostics = true;
     }
-    Promise.resolve(ext.runtime?.sendMessage?.(payload)).catch(() => {});
-  } catch {}
+    return Promise.resolve(ext.runtime?.sendMessage?.(payload)).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
 }
 
 ext.runtime?.onMessage?.addListener((msg, sender) => {
@@ -1252,10 +1254,14 @@ async function executeToolWithHITL(toolName, args, runState) {
       if (typeof oldTarget === 'number' && oldTarget !== newTabId) {
         setTabOperating(false, '', oldTarget);
       }
-      setTabOperating(true, 'Opened new tab', newTabId, {
-        diagnostics: runState.diagnostics,
-        resetDiagnostics: true,
-      });
+      if (runState.diagnostics?.enabled) {
+        await setTabOperating(true, 'Opened new tab', newTabId, {
+          diagnostics: runState.diagnostics,
+          resetDiagnostics: true,
+        });
+      } else {
+        setTabOperating(true, 'Opened new tab', newTabId);
+      }
       syncPinnedTabs(runState);
       updateRunTabBanner(runState);
     } else if (toolName === 'switch_tab' && typeof result?.tabId === 'number') {
@@ -1272,10 +1278,14 @@ async function executeToolWithHITL(toolName, args, runState) {
       if (typeof oldTarget === 'number' && oldTarget !== newTabId) {
         setTabOperating(false, '', oldTarget);
       }
-      setTabOperating(true, 'Switched tab', newTabId, {
-        diagnostics: runState.diagnostics,
-        resetDiagnostics: true,
-      });
+      if (runState.diagnostics?.enabled) {
+        await setTabOperating(true, 'Switched tab', newTabId, {
+          diagnostics: runState.diagnostics,
+          resetDiagnostics: true,
+        });
+      } else {
+        setTabOperating(true, 'Switched tab', newTabId);
+      }
       syncPinnedTabs(runState);
       updateRunTabBanner(runState);
     } else if (toolName === 'close_tab') {
@@ -1298,8 +1308,8 @@ async function executeToolWithHITL(toolName, args, runState) {
         updateRunTabBanner(runState);
       }
       syncPinnedTabs(runState);
-    } else if (toolName === 'navigate_tab') {
-      setTabOperating(true, 'Page loaded', runState.targetTabId, {
+    } else if (toolName === 'navigate_tab' && runState.diagnostics?.enabled) {
+      await setTabOperating(true, 'Page loaded', runState.targetTabId, {
         diagnostics: runState.diagnostics,
         resetDiagnostics: true,
       });
@@ -2001,10 +2011,15 @@ async function runAgent(promptText) {
     }
 
     els.stepStatus.textContent = 'Running autonomously...';
-    setTabOperating(true, 'Inspecting tab...', runState.targetTabId, {
-      diagnostics: runState.diagnostics,
-      resetDiagnostics: true,
-    });
+    if (runState.diagnostics?.enabled) {
+      await setTabOperating(true, 'Inspecting tab...', runState.targetTabId, {
+        diagnostics: runState.diagnostics,
+        resetDiagnostics: true,
+      });
+      throwIfAborted(signal);
+    } else {
+      setTabOperating(true, 'Inspecting tab...', runState.targetTabId);
+    }
 
     const activeTools = getActiveTools(runConfig);
     const systemPrompt = buildSystemPrompt(runConfig);

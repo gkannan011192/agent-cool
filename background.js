@@ -21,6 +21,210 @@ const MAX_AGENT_OWNED_TABS = 8;
 
 let lastFocusedNormalWindowId = null;
 let companionOpenPromise = null;
+const mainWorldDiagTabs = new Set();
+
+function mainWorldInstallDiagnostics(reset) {
+  const MAX = 25;
+  const KEY = '__browserpilotDiag';
+  let state = window[KEY];
+  if (!state) {
+    state = {
+      active: false,
+      entries: [],
+      droppedCount: 0,
+      onError: null,
+      onRejection: null,
+    };
+    window[KEY] = state;
+  }
+
+  if (reset) {
+    state.entries = [];
+    state.droppedCount = 0;
+  }
+
+  if (state.active) return { ok: true, alreadyActive: true };
+
+  const pushEntry = (entry) => {
+    if (state.entries.length >= MAX) {
+      state.entries.shift();
+      state.droppedCount += 1;
+    }
+    state.entries.push(entry);
+  };
+
+  const isIgnored = (node) => {
+    let cur = node;
+    while (cur) {
+      if (cur.nodeType === 1) {
+        if (cur.id === 'browserpilot-overlay-host') return true;
+        if (
+          typeof cur.getAttribute === 'function' &&
+          cur.getAttribute('data-browserpilot-ignore') === 'true'
+        ) {
+          return true;
+        }
+      }
+      cur =
+        cur.parentElement ||
+        (typeof cur.getRootNode === 'function' ? cur.getRootNode()?.host : null);
+    }
+    return false;
+  };
+
+  state.onError = (event) => {
+    if (!state.active || !event) return;
+    try {
+      const target = event.target;
+      if (target && target !== window && target.nodeType === 1) {
+        if (isIgnored(target)) return;
+        const tag = (target.tagName || 'resource').toLowerCase();
+        const rawUrl =
+          target.currentSrc ||
+          (typeof target.getAttribute === 'function'
+            ? target.getAttribute('src') || target.getAttribute('href')
+            : '') ||
+          target.src ||
+          target.href ||
+          '';
+        pushEntry({
+          kind: 'resource_error',
+          tag,
+          url: String(rawUrl || ''),
+          message: 'Failed to load <' + tag + '> resource',
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      const rawMsg = event.message || event.error?.message || 'Uncaught runtime error';
+      pushEntry({
+        kind: 'runtime_error',
+        message: String(rawMsg),
+        source: String(event.filename || ''),
+        line: typeof event.lineno === 'number' && event.lineno > 0 ? event.lineno : null,
+        column: typeof event.colno === 'number' && event.colno > 0 ? event.colno : null,
+        timestamp: Date.now(),
+      });
+    } catch {
+      // Never break host page error handling
+    }
+  };
+
+  state.onRejection = (event) => {
+    if (!state.active || !event) return;
+    try {
+      const reason = event.reason;
+      let reasonText = '';
+      if (reason && typeof reason === 'object' && typeof reason.message === 'string') {
+        reasonText = (reason.name ? reason.name + ': ' : '') + reason.message;
+      } else if (typeof reason === 'string') {
+        reasonText = reason;
+      } else if (reason !== undefined && reason !== null) {
+        reasonText = String(reason);
+      }
+      pushEntry({
+        kind: 'unhandled_rejection',
+        message: String(reasonText || 'Unhandled promise rejection'),
+        timestamp: Date.now(),
+      });
+    } catch {
+      // Never break host page rejection handling
+    }
+  };
+
+  state.active = true;
+  window.addEventListener('error', state.onError, true);
+  window.addEventListener('unhandledrejection', state.onRejection);
+  return { ok: true, alreadyActive: false };
+}
+
+function mainWorldReadDiagnostics(clear) {
+  const KEY = '__browserpilotDiag';
+  const state = window[KEY];
+  if (!state) return null;
+  const entries = Array.isArray(state.entries) ? state.entries.slice() : [];
+  const droppedCount = typeof state.droppedCount === 'number' ? state.droppedCount : 0;
+  if (clear) {
+    state.entries = [];
+    state.droppedCount = 0;
+  }
+  return {
+    active: Boolean(state.active),
+    entries,
+    droppedCount,
+  };
+}
+
+function mainWorldTeardownDiagnostics() {
+  const KEY = '__browserpilotDiag';
+  const state = window[KEY];
+  if (!state) return { ok: true };
+  state.active = false;
+  if (state.onError) {
+    window.removeEventListener('error', state.onError, true);
+  }
+  if (state.onRejection) {
+    window.removeEventListener('unhandledrejection', state.onRejection);
+  }
+  state.entries = [];
+  state.droppedCount = 0;
+  try {
+    delete window[KEY];
+  } catch {
+    window[KEY] = undefined;
+  }
+  return { ok: true };
+}
+
+async function installMainWorldDiagnostics(tabId, reset = false) {
+  if (!ext.scripting?.executeScript || !isValidTabId(tabId)) return false;
+  try {
+    await ext.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: mainWorldInstallDiagnostics,
+      args: [Boolean(reset)],
+    });
+    mainWorldDiagTabs.add(tabId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readMainWorldDiagnostics(tabId, clear = false) {
+  if (!ext.scripting?.executeScript || !isValidTabId(tabId)) return null;
+  try {
+    const results = await ext.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: mainWorldReadDiagnostics,
+      args: [Boolean(clear)],
+    });
+    const first = Array.isArray(results) ? results[0]?.result : null;
+    return first && typeof first === 'object' ? first : null;
+  } catch {
+    return null;
+  }
+}
+
+function teardownMainWorldDiagnosticsQuietly(tabId) {
+  if (!isValidTabId(tabId) || !mainWorldDiagTabs.has(tabId)) return;
+  mainWorldDiagTabs.delete(tabId);
+  if (!ext.scripting?.executeScript) return;
+  try {
+    Promise.resolve(
+      ext.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        func: mainWorldTeardownDiagnostics,
+      })
+    ).catch(() => {});
+  } catch {
+    // Ignore teardown errors if tab is already closed
+  }
+}
 
 function isValidTabId(tabId) {
   return typeof tabId === 'number' && Number.isInteger(tabId) && tabId >= 0;
@@ -484,6 +688,7 @@ async function navigateAndWait(tabId, targetUrl, currentUrl, timeoutMs = 10000) 
 
 function clearOperatingOverlayQuietly(tabId) {
   if (!isValidTabId(tabId)) return;
+  teardownMainWorldDiagnosticsQuietly(tabId);
   try {
     Promise.resolve(
       ext.tabs.sendMessage(tabId, {
@@ -832,6 +1037,8 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const tabUrl = tab.url || tab.pendingUrl || '';
         if (active) {
           await ensureContentScript(tab.id, tabUrl);
+        } else {
+          teardownMainWorldDiagnosticsQuietly(tab.id);
         }
         const uiMsg = {
           type: 'BROWSERPILOT_OPERATING_UI',
@@ -843,6 +1050,11 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           uiMsg.diagnosticsEnabled = diagCheck.allowed;
           if (message.resetDiagnostics === true) {
             uiMsg.resetDiagnostics = true;
+          }
+          if (diagCheck.allowed) {
+            await installMainWorldDiagnostics(tab.id, message.resetDiagnostics === true);
+          } else {
+            teardownMainWorldDiagnosticsQuietly(tab.id);
           }
         }
         await ext.tabs.sendMessage(tab.id, uiMsg);
@@ -928,6 +1140,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
 
+        let toolArgs = args;
         if (toolName === 'get_page_diagnostics') {
           const runCtx = normalizeRunContext(message.runContext, message.tabId);
           const diagCheck = checkDiagnosticsAllowed(tabUrl, runCtx.diagnostics);
@@ -935,6 +1148,14 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ ok: false, error: diagCheck.error });
             return;
           }
+          const mainWorldDiagnostics = await readMainWorldDiagnostics(
+            tab.id,
+            Boolean(args?.clear)
+          );
+          if (!mainWorldDiagnostics) {
+            await installMainWorldDiagnostics(tab.id, false);
+          }
+          toolArgs = { ...args, _mainWorldDiagnostics: mainWorldDiagnostics };
         }
 
         await ensureContentScript(tab.id, tabUrl);
@@ -948,7 +1169,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           result = await ext.tabs.sendMessage(tab.id, {
             type: 'BROWSERPILOT_DOM_ACTION',
             toolName,
-            args,
+            args: toolArgs,
           });
         } catch (sendErr) {
           if (mayTriggerNavigation && isNavigationPortClosedError(sendErr)) {
