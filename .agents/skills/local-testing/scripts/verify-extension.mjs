@@ -1563,6 +1563,550 @@ await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring bu
   assert.equal(winListeners.unhandledrejection.length, 0, 'Operating end must detach unhandledrejection listener');
 });
 
+// 9. Behavioral VM tests: Enhanced In-Page Agent Overlay UX (Issue #19)
+await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedback, scroll cue, tag flip, HUD modes & cleanup)', async () => {
+  const contentSource = readRepoFile('content.js');
+  const bgSource = readRepoFile('background.js');
+  const sidepanelSource = readRepoFile('sidepanel.js');
+
+  // --- (a) background.js forwards mode from BROWSERPILOT_SET_OPERATING -> BROWSERPILOT_OPERATING_UI ---
+  let bgOnMessage = null;
+  const bgSentToTabs = [];
+  const bgTabs = new Map([
+    [77, { id: 77, url: 'https://example.com/overlay', title: 'Overlay Test', windowId: 1, active: true }],
+  ]);
+  const bgSandbox = {
+    globalThis: {},
+    chrome: {
+      runtime: {
+        id: 'ext-overlay-id',
+        getURL: (p) => `chrome-extension://ext-overlay-id/${p}`,
+        onInstalled: { addListener: () => {} },
+        onMessage: { addListener: (fn) => (bgOnMessage = fn) },
+        onConnect: { addListener: () => {} },
+      },
+      action: { onClicked: { addListener: () => {} } },
+      windows: {
+        WINDOW_ID_NONE: -1,
+        onFocusChanged: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+        get: async (id) => ({ id: id ?? 1, type: 'normal' }),
+      },
+      tabs: {
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} },
+        get: async (id) => ({ ...bgTabs.get(id) }),
+        query: async () => [...bgTabs.values()],
+        sendMessage: async (tabId, msg) => {
+          bgSentToTabs.push({ tabId, msg });
+          return { ok: true };
+        },
+      },
+      scripting: { executeScript: async () => {} },
+      permissions: { contains: async () => true },
+    },
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Number,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  bgSandbox.globalThis = bgSandbox;
+  vm.runInNewContext(bgSource, bgSandbox, { filename: 'background.js' });
+
+  const callBg = (msg) =>
+    new Promise((resolve) => {
+      const ret = bgOnMessage(msg, { id: 'ext-overlay-id' }, resolve);
+      if (ret === false || ret === undefined) resolve(undefined);
+    });
+
+  for (const mode of ['reading', 'acting', 'hitl']) {
+    bgSentToTabs.length = 0;
+    await callBg({
+      type: 'BROWSERPILOT_SET_OPERATING',
+      tabId: 77,
+      active: true,
+      actionText: `Mode ${mode}`,
+      mode,
+    });
+    const uiMsg = bgSentToTabs.find((m) => m.tabId === 77 && m.msg.type === 'BROWSERPILOT_OPERATING_UI')?.msg;
+    assert.equal(uiMsg?.mode, mode, `background.js must forward mode="${mode}" to BROWSERPILOT_OPERATING_UI`);
+  }
+
+  // Verify sidepanel.js wires getToolOverlayMode and HITL mode
+  assert.ok(sidepanelSource.includes("mode: 'hitl'"), 'sidepanel.js must set mode: "hitl" during HITL pauses');
+  assert.ok(sidepanelSource.includes('getToolOverlayMode'), 'sidepanel.js must expose getToolOverlayMode');
+
+  // --- (b) content.js full overlay DOM/interaction VM tests ---
+  let contentOnMessage = null;
+  const sentRuntimeMessages = [];
+  const activeTimers = new Set();
+  const trackedSetTimeout = (fn, ms) => {
+    const t = setTimeout(() => {
+      activeTimers.delete(t);
+      fn();
+    }, ms);
+    activeTimers.add(t);
+    return t;
+  };
+  const trackedClearTimeout = (t) => {
+    activeTimers.delete(t);
+    clearTimeout(t);
+  };
+
+  class OverlayFakeEl {
+    constructor(tag, attrs = {}, rect = null, ns = null) {
+      this.nodeType = 1;
+      this.isConnected = true;
+      this.tagName = tag.toUpperCase();
+      this.namespaceURI = ns;
+      this.attrs = { ...attrs };
+      this.id = attrs.id || '';
+      this.type = attrs.type || '';
+      this.value = attrs.value || '';
+      this.name = attrs.name || '';
+      this.innerText = attrs.text || '';
+      this.textContent = attrs.text || '';
+      this.style = {};
+      this.dataset = {};
+      this.children = [];
+      this.parentElement = null;
+      this.shadowRoot = null;
+      this.listeners = {};
+      this._rect = rect || { width: 120, height: 32, top: 100, left: 40, right: 160, bottom: 132 };
+      this.offsetWidth = this._rect.width;
+      this.scrollHeight = 2000;
+      this.scrollTop = 0;
+    }
+    get attributes() {
+      return Object.entries(this.attrs).map(([name, value]) => ({ name, value: String(value) }));
+    }
+    getRootNode() {
+      return fakeDoc;
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === 'id') this.id = String(v);
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    hasAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k);
+    }
+    matches(sel) {
+      if (sel.includes('data-browserpilot-ignore')) return this.attrs['data-browserpilot-ignore'] === 'true';
+      if (sel.includes('button') && this.tagName === 'BUTTON') return true;
+      if (sel.includes('input') && this.tagName === 'INPUT') return true;
+      if (sel === '.extract-item') return (this.attrs.class || '').split(/\s+/).includes('extract-item');
+      return false;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    getBoundingClientRect() {
+      return { ...this._rect };
+    }
+    checkVisibility() {
+      return this._rect.width > 0 && this._rect.height > 0;
+    }
+    scrollIntoView() {}
+    focus() {}
+    click() {
+      this.dispatchEvent({ type: 'click', stopPropagation() {} });
+    }
+    dispatchEvent(evt) {
+      for (const fn of this.listeners[evt.type] || []) fn(evt);
+      return true;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners[type]) this.listeners[type] = [];
+      this.listeners[type].push(fn);
+    }
+    appendChild(child) {
+      this.children.push(child);
+      child.parentElement = this;
+      child.isConnected = true;
+      return child;
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      for (const n of nodes) this.appendChild(n);
+    }
+    remove() {
+      this.isConnected = false;
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+    }
+    attachShadow() {
+      const sr = new OverlayFakeEl('shadow-root');
+      sr.host = this;
+      this.shadowRoot = sr;
+      return sr;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (sel === '*' || (sel.startsWith('#') && c.id === sel.slice(1)) || (sel.startsWith('.') && (c.attrs.class || '').split(/\s+/).includes(sel.slice(1))) || c.matches(sel)) {
+            out.push(c);
+          }
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  class OverlayFakeInput extends OverlayFakeEl {}
+
+  const topButton = new OverlayFakeEl(
+    'button',
+    { id: 'top-btn', text: 'Top Action' },
+    { width: 110, height: 28, top: 8, left: 20, right: 130, bottom: 36 },
+  );
+  const normalButton = new OverlayFakeEl(
+    'button',
+    { id: 'normal-btn', text: 'Normal Action' },
+    { width: 120, height: 32, top: 180, left: 60, right: 180, bottom: 212 },
+  );
+  const textInput = new OverlayFakeInput(
+    'input',
+    { id: 'search-input', type: 'text', name: 'q', value: '' },
+    { width: 200, height: 32, top: 240, left: 60, right: 260, bottom: 272 },
+  );
+  // Create 30 visible .extract-item elements to test MAX_EXTRACT_HIGHLIGHTS (25) cap + badge count
+  const extractItems = Array.from({ length: 30 }, (_, i) =>
+    new OverlayFakeEl(
+      'div',
+      { class: 'extract-item', text: `Item ${i + 1}` },
+      { width: 140, height: 22, top: 60 + i * 20, left: 300, right: 440, bottom: 82 + i * 20 },
+    ),
+  );
+
+  const htmlRoot = new OverlayFakeEl('html');
+  const bodyEl = new OverlayFakeEl('body', { text: 'Overlay fixture body' });
+  htmlRoot.appendChild(bodyEl);
+  bodyEl.appendChild(topButton);
+  bodyEl.appendChild(normalButton);
+  bodyEl.appendChild(textInput);
+  for (const item of extractItems) bodyEl.appendChild(item);
+
+  let scrolledByCalls = [];
+  let scrolledToCalls = [];
+
+  const fakeDoc = {
+    title: 'Overlay UX Fixture',
+    body: bodyEl,
+    documentElement: htmlRoot,
+    createElement: (tag) => new OverlayFakeEl(tag),
+    createElementNS: (ns, tag) => new OverlayFakeEl(tag, {}, null, ns),
+    getElementById: (id) => {
+      const found = htmlRoot.querySelector(`#${id}`);
+      return found || (htmlRoot.id === id ? htmlRoot : null);
+    },
+    querySelector: (sel) => {
+      if (sel.includes('data-browserpilot-id')) {
+        const m = sel.match(/data-browserpilot-id="([^"]+)"/);
+        if (m) {
+          return htmlRoot.querySelectorAll('*').find((el) => el.getAttribute('data-browserpilot-id') === m[1]) || null;
+        }
+      }
+      return htmlRoot.querySelector(sel);
+    },
+    querySelectorAll: (sel) => {
+      if (sel.includes('data-browserpilot-id')) {
+        const m = sel.match(/data-browserpilot-id="([^"]+)"/);
+        if (m) {
+          return htmlRoot.querySelectorAll('*').filter((el) => el.getAttribute('data-browserpilot-id') === m[1]);
+        }
+      }
+      if (sel === '*') return htmlRoot.querySelectorAll('*');
+      if (sel === '.extract-item') return extractItems;
+      if (sel.includes('button') || sel.includes('input')) {
+        return [topButton, normalButton, textInput];
+      }
+      return htmlRoot.querySelectorAll(sel);
+    },
+  };
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  }
+
+  const cSandbox = {
+    globalThis: {},
+    window: null,
+    document: fakeDoc,
+    location: { href: 'https://example.com/overlay-fixture' },
+    innerHeight: 800,
+    innerWidth: 1280,
+    scrollX: 0,
+    scrollY: 0,
+    scrollBy: (opts) => {
+      scrolledByCalls.push(opts);
+      cSandbox.scrollY = Math.max(0, cSandbox.scrollY + (opts?.top || 0));
+    },
+    scrollTo: (opts) => {
+      scrolledToCalls.push(opts);
+      cSandbox.scrollY = Math.max(0, opts?.top || 0);
+    },
+    Event: FakeEvent,
+    MouseEvent: FakeEvent,
+    PointerEvent: FakeEvent,
+    KeyboardEvent: FakeEvent,
+    InputEvent: FakeEvent,
+    CSS: { escape: (s) => String(s) },
+    Element: OverlayFakeEl,
+    HTMLElement: OverlayFakeEl,
+    HTMLInputElement: OverlayFakeInput,
+    HTMLTextAreaElement: class extends OverlayFakeEl {},
+    HTMLSelectElement: class extends OverlayFakeEl {},
+    HTMLFormElement: class extends OverlayFakeEl {},
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', overflow: 'visible', overflowY: 'visible' }),
+    requestAnimationFrame: (cb) => trackedSetTimeout(cb, 0),
+    setTimeout: trackedSetTimeout,
+    clearTimeout: trackedClearTimeout,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Number,
+    String,
+    Math,
+    Date,
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => (contentOnMessage = fn) },
+        sendMessage: (msg) => {
+          sentRuntimeMessages.push(msg);
+          return Promise.resolve();
+        },
+      },
+    },
+    console: { log() {}, warn() {}, error() {} },
+  };
+  cSandbox.window = cSandbox;
+  cSandbox.globalThis = cSandbox;
+  vm.runInNewContext(contentSource, cSandbox, { filename: 'content.js' });
+
+  const sendContent = (msg) =>
+    new Promise((resolve) => {
+      const ret = contentOnMessage(msg, {}, resolve);
+      if (ret === false || ret === undefined) resolve(undefined);
+    });
+
+  const collectTree = (root) => {
+    const list = [];
+    const walk = (n) => {
+      for (const c of n.children) {
+        list.push(c);
+        walk(c);
+      }
+    };
+    walk(root);
+    return list;
+  };
+
+  // (a) Mount overlay via BROWSERPILOT_OPERATING_UI -> SVG arrow cursor replaces #cursor-dot,
+  // all nodes have data-browserpilot-ignore="true", and prefers-reduced-motion is present
+  await sendContent({ type: 'BROWSERPILOT_OPERATING_UI', active: true, actionText: 'Starting', mode: 'acting' });
+  const host = fakeDoc.getElementById('browserpilot-overlay-host');
+  assert.ok(host, 'Overlay host must be mounted');
+  assert.equal(host.getAttribute('data-browserpilot-ignore'), 'true', 'Overlay host must carry data-browserpilot-ignore="true"');
+  assert.ok(host.shadowRoot, 'Overlay host must attach an open shadowRoot');
+
+  const shadowNodes = collectTree(host.shadowRoot);
+  assert.ok(shadowNodes.length >= 15, `Expected full overlay DOM tree, found ${shadowNodes.length} nodes`);
+  for (const node of shadowNodes) {
+    assert.equal(
+      node.getAttribute('data-browserpilot-ignore'),
+      'true',
+      `Overlay node <${node.tagName} id="${node.id}"> is missing data-browserpilot-ignore="true"`,
+    );
+  }
+
+  assert.equal(host.shadowRoot.querySelector('#cursor-dot'), null, 'Legacy #cursor-dot must be removed');
+  const cursorArrow = host.shadowRoot.querySelector('#cursor-arrow');
+  const cursorArrowPath = host.shadowRoot.querySelector('#cursor-arrow-path');
+  assert.ok(cursorArrow && cursorArrow.tagName === 'SVG', 'Expected SVG #cursor-arrow');
+  assert.equal(cursorArrow.namespaceURI, 'http://www.w3.org/2000/svg', '#cursor-arrow must use SVG namespace');
+  assert.ok(cursorArrowPath && cursorArrowPath.tagName === 'PATH', 'Expected SVG #cursor-arrow-path');
+  assert.equal(cursorArrowPath.namespaceURI, 'http://www.w3.org/2000/svg', '#cursor-arrow-path must use SVG namespace');
+
+  const styleEl = shadowNodes.find((n) => n.tagName === 'STYLE');
+  assert.ok(styleEl && styleEl.textContent.includes('@media (prefers-reduced-motion: reduce)'), 'Overlay CSS must include @media (prefers-reduced-motion: reduce)');
+
+  // (b) get_page_context sets reading mode and triggers scan sweep without indexing overlay nodes
+  const ctxRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'get_page_context',
+    args: { includeText: true },
+  });
+  assert.equal(ctxRes?.ok, true, 'get_page_context must succeed');
+  const overlayEl = host.shadowRoot.querySelector('#overlay');
+  const frameEl = host.shadowRoot.querySelector('#frame');
+  const hudEl = host.shadowRoot.querySelector('#hud');
+  const scanSweepEl = host.shadowRoot.querySelector('#scan-sweep');
+  assert.equal(overlayEl.getAttribute('data-mode'), 'reading', 'get_page_context must set #overlay data-mode="reading"');
+  assert.equal(frameEl.getAttribute('data-mode'), 'reading', 'get_page_context must set #frame data-mode="reading"');
+  assert.equal(hudEl.getAttribute('data-mode'), 'reading', 'get_page_context must set #hud data-mode="reading"');
+  assert.equal(scanSweepEl.getAttribute('data-active'), 'true', 'get_page_context must activate #scan-sweep');
+  assert.equal(frameEl.getAttribute('data-scanning'), 'true', 'get_page_context must set #frame data-scanning="true"');
+  assert.ok(
+    !JSON.stringify(ctxRes).includes('browserpilot-overlay-host') && !ctxRes.elements.some((e) => e.text === 'Stop'),
+    'get_page_context must never index overlay nodes',
+  );
+
+  // (c) extract_data highlights visible matched elements (capped at 25) and shows extracted count badge
+  const extractRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'extract_data',
+    args: { selector: '.extract-item', limit: 30 },
+  });
+  assert.equal(extractRes?.ok, true, 'extract_data must succeed');
+  assert.equal(extractRes.count, 30, 'extract_data should return all 30 items');
+  const extractLayer = host.shadowRoot.querySelector('#extract-layer');
+  const extractBadge = host.shadowRoot.querySelector('#extract-badge');
+  assert.equal(extractLayer.children.length, 25, 'Extraction highlight boxes must be capped at 25');
+  for (const box of extractLayer.children) {
+    assert.equal(box.getAttribute('data-browserpilot-ignore'), 'true', 'Every .extract-box must have data-browserpilot-ignore="true"');
+  }
+  assert.equal(extractBadge.getAttribute('data-active'), 'true', '#extract-badge must be active');
+  assert.equal(extractBadge.textContent, 'Extracted 30 items', `Unexpected #extract-badge text: ${extractBadge.textContent}`);
+
+  // Singular badge count check
+  await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'extract_data',
+    args: { selector: '.extract-item', limit: 1 },
+  });
+  assert.equal(extractBadge.textContent, 'Extracted 1 item', 'Singular count badge should read "Extracted 1 item"');
+
+  // (d) scroll_page triggers directional scroll cue
+  const scrollCue = host.shadowRoot.querySelector('#scroll-cue');
+  const scrollDown = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'scroll_page',
+    args: { direction: 'down', amount: 300 },
+  });
+  assert.equal(scrollDown?.ok, true, 'scroll_page down must succeed');
+  assert.equal(scrollCue.getAttribute('data-active'), 'true', '#scroll-cue must be active on scroll_page');
+  assert.equal(scrollCue.getAttribute('data-direction'), 'down', '#scroll-cue must reflect direction="down"');
+  assert.ok(scrollCue.textContent.includes('Scrolling down'), `Unexpected scroll cue text: ${scrollCue.textContent}`);
+  assert.equal(overlayEl.getAttribute('data-mode'), 'acting', 'scroll_page should set acting mode');
+
+  const scrollUp = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'scroll_page',
+    args: { direction: 'up', amount: 150 },
+  });
+  assert.equal(scrollUp?.ok, true, 'scroll_page up must succeed');
+  assert.equal(scrollCue.getAttribute('data-direction'), 'up', '#scroll-cue must reflect direction="up"');
+  assert.ok(scrollCue.textContent.includes('Scrolling up'), `Unexpected scroll cue text: ${scrollCue.textContent}`);
+
+  // (e) #highlight-tag flips below near-top elements (rect.top < 28) and stays above normal elements;
+  // click_element triggers click dip & ripple; type_text triggers typing pulse
+  const topId = topButton.getAttribute('data-browserpilot-id');
+  const normalId = normalButton.getAttribute('data-browserpilot-id');
+  const inputId = textInput.getAttribute('data-browserpilot-id');
+
+  const clickTop = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'click_element',
+    args: { agentId: topId },
+  });
+  assert.equal(clickTop?.ok, true, 'click_element on near-top button must succeed');
+  const highlightEl = host.shadowRoot.querySelector('#highlight');
+  const highlightTagEl = host.shadowRoot.querySelector('#highlight-tag');
+  const cursorEl = host.shadowRoot.querySelector('#cursor');
+  const clickRippleEl = host.shadowRoot.querySelector('#click-ripple');
+  assert.equal(highlightTagEl.getAttribute('data-placement'), 'below', '#highlight-tag must flip below when rect.top < 28');
+  assert.ok(parseInt(highlightTagEl.style.top, 10) > 0, `Expected positive top offset when flipped below, got ${highlightTagEl.style.top}`);
+  assert.equal(cursorEl.getAttribute('data-clicking'), 'true', 'click_element must set #cursor data-clicking="true"');
+  assert.equal(clickRippleEl.getAttribute('data-active'), 'true', 'click_element must activate #click-ripple');
+
+  const clickNormal = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'click_element',
+    args: { agentId: normalId },
+  });
+  assert.equal(clickNormal?.ok, true, 'click_element on normal button must succeed');
+  assert.equal(highlightTagEl.getAttribute('data-placement'), 'above', '#highlight-tag must stay above when rect.top >= 28');
+  assert.equal(highlightTagEl.style.top, '-22px', `Expected -22px top offset above element, got ${highlightTagEl.style.top}`);
+
+  const typeRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'type_text',
+    args: { agentId: inputId, text: 'hello' },
+  });
+  assert.equal(typeRes?.ok, true, 'type_text must succeed');
+  assert.equal(cursorEl.getAttribute('data-typing'), 'true', 'type_text must set #cursor data-typing="true"');
+  assert.equal(highlightEl.getAttribute('data-typing'), 'true', 'type_text must set #highlight data-typing="true"');
+
+  // (f) BROWSERPILOT_OPERATING_UI mode switching (acting / reading / hitl / paused) & complete cleanup on active: false / Stop
+  for (const [inputMode, expectedMode] of [
+    ['acting', 'acting'],
+    ['reading', 'reading'],
+    ['hitl', 'hitl'],
+    ['paused', 'hitl'],
+  ]) {
+    await sendContent({
+      type: 'BROWSERPILOT_OPERATING_UI',
+      active: true,
+      actionText: `State ${inputMode}`,
+      mode: inputMode,
+    });
+    assert.equal(overlayEl.getAttribute('data-mode'), expectedMode, `#overlay data-mode mismatch for ${inputMode}`);
+    assert.equal(frameEl.getAttribute('data-mode'), expectedMode, `#frame data-mode mismatch for ${inputMode}`);
+    assert.equal(hudEl.getAttribute('data-mode'), expectedMode, `#hud data-mode mismatch for ${inputMode}`);
+  }
+
+  // active: false cleans up host and clears all pending timers
+  await sendContent({ type: 'BROWSERPILOT_OPERATING_UI', active: false, actionText: '' });
+  assert.equal(fakeDoc.getElementById('browserpilot-overlay-host'), null, 'active: false must remove overlay host');
+  assert.equal(activeTimers.size, 0, `active: false must clear all overlay timers (leaked ${activeTimers.size})`);
+
+  // Re-activate and verify clicking #stop-btn cleans up host, clears timers, and sends BROWSERPILOT_USER_ABORT
+  await sendContent({ type: 'BROWSERPILOT_OPERATING_UI', active: true, actionText: 'Running', mode: 'acting' });
+  const hostAgain = fakeDoc.getElementById('browserpilot-overlay-host');
+  assert.ok(hostAgain, 'Overlay host should remount cleanly');
+  const stopBtn = hostAgain.shadowRoot.querySelector('#stop-btn');
+  assert.ok(stopBtn, 'Expected #stop-btn in overlay HUD');
+  sentRuntimeMessages.length = 0;
+  stopBtn.click();
+  assert.equal(fakeDoc.getElementById('browserpilot-overlay-host'), null, 'Clicking #stop-btn must remove overlay host');
+  assert.equal(activeTimers.size, 0, `Clicking #stop-btn must clear all overlay timers (leaked ${activeTimers.size})`);
+  assert.ok(
+    sentRuntimeMessages.some((m) => m?.type === 'BROWSERPILOT_USER_ABORT'),
+    'Clicking #stop-btn must send BROWSERPILOT_USER_ABORT',
+  );
+});
+
 const failedCount = results.filter((r) => !r.ok).length;
 console.log(`\nSummary: ${results.length - failedCount}/${results.length} checks passed.`);
 if (failedCount > 0) process.exit(1);
