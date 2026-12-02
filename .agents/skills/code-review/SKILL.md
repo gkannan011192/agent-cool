@@ -76,3 +76,6 @@ For each finding include:
 - **REQUEST CHANGES:** Any `Critical` or `High` issue, any broken existing feature, any weakened CAPTCHA/security guardrail, or failing/missing baseline verification.
 - **APPROVE WITH NOTES:** No `Critical`/`High` issues, baseline tests pass, only `Medium`/`Low` improvements or documented manual browser checks remain.
 - **APPROVE:** All 6 pillars pass with strong testing evidence and no blocking findings.
+
+### Posting Inline PR Review Comments
+When posting individual review comments directly on a GitHub PR, format each comment using [.github/PR_COMMENT_TEMPLATE.md](../../../.github/PR_COMMENT_TEMPLATE.md) (Severity, Category, Description/Impact, and Suggested Fix).
