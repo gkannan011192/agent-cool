@@ -809,6 +809,17 @@ async function execTabTool(toolName, args, tabId, runContext) {
   }
 }
 
+const READING_OVERLAY_TOOLS = new Set([
+  'get_page_context',
+  'extract_data',
+  'get_page_diagnostics',
+  'list_tabs',
+]);
+
+function getToolOverlayMode(toolName) {
+  return READING_OVERLAY_TOOLS.has(toolName) ? 'reading' : 'acting';
+}
+
 function setTabOperating(active, actionText, tabId, options = null) {
   if (typeof tabId !== 'number') return Promise.resolve();
   try {
@@ -818,6 +829,9 @@ function setTabOperating(active, actionText, tabId, options = null) {
       active,
       actionText: actionText || '',
     };
+    if (active && typeof options?.mode === 'string' && options.mode) {
+      payload.mode = options.mode;
+    }
     if (active && options?.diagnostics) {
       payload.diagnostics = options.diagnostics;
     }
@@ -897,7 +911,7 @@ function waitForHITLBanner({
     updateBodyView(view, 'Paused: ' + reason);
     stepLines.push(stepPausedLine);
     updateStepsView(view, stepLines);
-    setTabOperating(true, operatingText, tabId);
+    setTabOperating(true, operatingText, tabId, { mode: 'hitl' });
 
     const cleanup = () => {
       els.hitlBanner.classList.add('hidden');
@@ -913,7 +927,7 @@ function waitForHITLBanner({
       cleanup();
       els.stepStatus.textContent = 'Running autonomously...';
       updateBodyView(view, 'Resuming...');
-      setTabOperating(true, 'Resuming...', tabId);
+      setTabOperating(true, 'Resuming...', tabId, { mode: 'acting' });
       stepLines.push(stepResumedLine);
       updateStepsView(view, stepLines);
       resolve(true);
@@ -927,7 +941,7 @@ function waitForHITLBanner({
       } else {
         els.stepStatus.textContent = 'Running autonomously...';
         updateBodyView(view, cancelledBodyText);
-        setTabOperating(true, cancelledBodyText, tabId);
+        setTabOperating(true, cancelledBodyText, tabId, { mode: 'acting' });
         stepLines.push(stepCancelledLine);
         updateStepsView(view, stepLines);
         resolve(false);
@@ -1059,6 +1073,7 @@ async function executeToolWithHITL(toolName, args, runState) {
   updateStepsView(view, stepLines);
   setTabOperating(true, 'Running ' + toolName + '...', runState.targetTabId, {
     diagnostics: runState.diagnostics,
+    mode: getToolOverlayMode(toolName),
   });
 
   if (toolName === 'get_page_diagnostics') {
@@ -2015,10 +2030,11 @@ async function runAgent(promptText) {
       await setTabOperating(true, 'Inspecting tab...', runState.targetTabId, {
         diagnostics: runState.diagnostics,
         resetDiagnostics: true,
+        mode: 'reading',
       });
       throwIfAborted(signal);
     } else {
-      setTabOperating(true, 'Inspecting tab...', runState.targetTabId);
+      setTabOperating(true, 'Inspecting tab...', runState.targetTabId, { mode: 'reading' });
     }
 
     const activeTools = getActiveTools(runConfig);

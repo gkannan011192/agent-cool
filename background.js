@@ -1045,6 +1045,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           active,
           actionText: message.actionText || '',
         };
+        if (active && typeof message.mode === 'string' && message.mode) {
+          uiMsg.mode = message.mode;
+        }
         if (active && message.diagnostics && typeof message.diagnostics === 'object') {
           const diagCheck = checkDiagnosticsAllowed(tabUrl, message.diagnostics);
           uiMsg.diagnosticsEnabled = diagCheck.allowed;
