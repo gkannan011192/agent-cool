@@ -490,24 +490,85 @@
     return collapsed.length > maxLen ? collapsed.slice(0, maxLen) + '...' : collapsed;
   }
 
+  function getNodeWindow(node) {
+    return node?.ownerDocument?.defaultView || window;
+  }
+
+  function isShadowRoot(node) {
+    if (!node) return false;
+    const view = node.ownerDocument?.defaultView || window;
+    if (typeof view?.ShadowRoot === 'function' && node instanceof view.ShadowRoot) return true;
+    if (typeof ShadowRoot === 'function' && node instanceof ShadowRoot) return true;
+    return node.nodeType === 11 && Boolean(node.host);
+  }
+
+  function isHtmlElementOf(el, ctorName) {
+    if (!el || el.nodeType !== 1) return false;
+    const view = getNodeWindow(el);
+    const viewCtor = view?.[ctorName];
+    if (typeof viewCtor === 'function' && el instanceof viewCtor) return true;
+    const topCtor = globalThis[ctorName];
+    if (typeof topCtor === 'function' && el instanceof topCtor) return true;
+    return false;
+  }
+
+  function getHostFrameElement(node) {
+    const doc = node?.nodeType === 9 ? node : node?.ownerDocument;
+    if (!doc || doc === document) return null;
+    try {
+      const frameEl = doc.defaultView?.frameElement || null;
+      return frameEl && frameEl.nodeType === 1 ? frameEl : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function getAccessibleIframeDocument(frameEl) {
+    if (!frameEl || frameEl.nodeType !== 1) return null;
+    if ((frameEl.tagName || '').toUpperCase() !== 'IFRAME') return null;
+    if (
+      frameEl.id === OVERLAY_HOST_ID ||
+      frameEl.getAttribute?.('data-browserpilot-ignore') === 'true'
+    ) {
+      return null;
+    }
+    try {
+      const childDoc = frameEl.contentDocument;
+      if (!childDoc || typeof childDoc.querySelectorAll !== 'function') return null;
+      // Probe a same-origin property so cross-origin/sandboxed frames throw here cleanly
+      void childDoc.nodeType;
+      return childDoc;
+    } catch {
+      return null;
+    }
+  }
+
   function getParentAcrossShadow(node) {
     if (!node) return null;
     if (node.parentElement) return node.parentElement;
     const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
-    if (root && typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot) {
+    if (isShadowRoot(root)) {
       return root.host || null;
     }
     return null;
   }
 
+  function getParentAcrossShadowAndFrames(node) {
+    const parent = getParentAcrossShadow(node);
+    if (parent) return parent;
+    return getHostFrameElement(node);
+  }
+
   function isIgnoredNode(el) {
     let cur = el;
-    while (cur) {
+    const visited = new Set();
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
       if (cur.nodeType === 1) {
         if (cur.id === OVERLAY_HOST_ID) return true;
         if (cur.getAttribute('data-browserpilot-ignore') === 'true') return true;
       }
-      cur = getParentAcrossShadow(cur);
+      cur = getParentAcrossShadowAndFrames(cur);
     }
     return false;
   }
@@ -525,7 +586,7 @@
           }
         }
         const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
-        if (root && typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot) {
+        if (isShadowRoot(root)) {
           cur = root.host || null;
           continue;
         }
@@ -544,23 +605,91 @@
     if (
       root.shadowRoot &&
       root.id !== OVERLAY_HOST_ID &&
-      root.getAttribute?.('data-browserpilot-ignore') !== 'true'
+      root.getAttribute?.('data-browserpilot-ignore') !== 'true' &&
+      !isIgnoredNode(root)
     ) {
       collectRoots(root.shadowRoot, roots, visited);
+    }
+
+    if (
+      root.nodeType === 1 &&
+      (root.tagName || '').toUpperCase() === 'IFRAME' &&
+      !isIgnoredNode(root)
+    ) {
+      const childDoc = getAccessibleIframeDocument(root);
+      if (childDoc) {
+        collectRoots(childDoc, roots, visited);
+      }
     }
 
     if (typeof root.querySelectorAll !== 'function') return roots;
     const all = root.querySelectorAll('*');
     for (let i = 0; i < all.length; i++) {
       const el = all[i];
-      if (el.id === OVERLAY_HOST_ID || el.getAttribute('data-browserpilot-ignore') === 'true') {
+      if (el.id === OVERLAY_HOST_ID || el.getAttribute?.('data-browserpilot-ignore') === 'true') {
         continue;
       }
-      if (el.shadowRoot) {
+      if (el.shadowRoot && !isIgnoredNode(el)) {
         collectRoots(el.shadowRoot, roots, visited);
+      }
+      if ((el.tagName || '').toUpperCase() === 'IFRAME' && !isIgnoredNode(el)) {
+        const childDoc = getAccessibleIframeDocument(el);
+        if (childDoc) {
+          collectRoots(childDoc, roots, visited);
+        }
       }
     }
     return roots;
+  }
+
+  function getElementViewportRect(el) {
+    const rect = el.getBoundingClientRect();
+    let offsetX = 0;
+    let offsetY = 0;
+    let curDoc = el.ownerDocument;
+    const visited = new Set();
+
+    while (curDoc && curDoc !== document && !visited.has(curDoc)) {
+      visited.add(curDoc);
+      const frameEl = getHostFrameElement(curDoc);
+      if (!frameEl || typeof frameEl.getBoundingClientRect !== 'function') break;
+      const frameRect = frameEl.getBoundingClientRect();
+      const frameView = getNodeWindow(frameEl);
+      let padLeft = 0;
+      let padTop = 0;
+      try {
+        const style = frameView.getComputedStyle(frameEl);
+        padLeft = parseFloat(style?.paddingLeft) || 0;
+        padTop = parseFloat(style?.paddingTop) || 0;
+      } catch {
+        padLeft = 0;
+        padTop = 0;
+      }
+      const borderLeft =
+        typeof frameEl.clientLeft === 'number' && Number.isFinite(frameEl.clientLeft)
+          ? frameEl.clientLeft
+          : 0;
+      const borderTop =
+        typeof frameEl.clientTop === 'number' && Number.isFinite(frameEl.clientTop)
+          ? frameEl.clientTop
+          : 0;
+      offsetX += frameRect.left + borderLeft + padLeft;
+      offsetY += frameRect.top + borderTop + padTop;
+      curDoc = frameEl.ownerDocument;
+    }
+
+    const left = rect.left + offsetX;
+    const top = rect.top + offsetY;
+    const width = rect.width;
+    const height = rect.height;
+    return {
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      width,
+      height,
+    };
   }
 
   function queryAllDeep(selector, root = document) {
@@ -641,6 +770,11 @@
         }
         cur = getParentAcrossShadow(cur);
       }
+    }
+
+    const hostFrame = getHostFrameElement(el);
+    if (hostFrame && !isVisible(hostFrame)) {
+      return false;
     }
 
     return true;
@@ -1408,7 +1542,7 @@
 
   function moveVirtualCursor(el, label, options = {}) {
     if (!operatingActive || !overlayRefs) return;
-    const rect = el.getBoundingClientRect();
+    const rect = getElementViewportRect(el);
     const vw = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1280;
     const vh = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
 
@@ -1485,7 +1619,7 @@
 
     moveVirtualCursor(el, label, options);
 
-    const rect = el.getBoundingClientRect();
+    const rect = getElementViewportRect(el);
     const vh = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
     const top = rect.top - 3;
     const left = rect.left - 3;
@@ -1580,7 +1714,7 @@
         const node = matchedNodes[i];
         if (!node || typeof node.getBoundingClientRect !== 'function') continue;
         if (!isVisible(node)) continue;
-        const r = node.getBoundingClientRect();
+        const r = getElementViewportRect(node);
         if (r.width <= 0 || r.height <= 0) continue;
         if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
 
@@ -1822,14 +1956,17 @@
       const t = cleanText(wrappingLabel.innerText || wrappingLabel.textContent, 160);
       if (t) texts.push(t);
     }
-    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+    const ownerDoc = el.ownerDocument || document;
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : ownerDoc;
     for (const refAttr of ['aria-labelledby', 'aria-describedby']) {
       const ids = (el.getAttribute(refAttr) || '').trim().split(/\s+/).filter(Boolean);
       for (let i = 0; i < ids.length; i++) {
         const refEl =
           typeof root.getElementById === 'function'
             ? root.getElementById(ids[i])
-            : document.getElementById(ids[i]);
+            : typeof ownerDoc.getElementById === 'function'
+              ? ownerDoc.getElementById(ids[i])
+              : null;
         if (refEl) {
           const t = cleanText(refEl.innerText || refEl.textContent, 160);
           if (t) texts.push(t);
@@ -1844,6 +1981,15 @@
     if (!el || el.nodeType !== 1) return false;
 
     if (closestAcrossShadow(el, CAPTCHA_WIDGET_SELECTORS)) return true;
+
+    let hostFrame = getHostFrameElement(el);
+    const visitedFrames = new Set();
+    while (hostFrame && !visitedFrames.has(hostFrame)) {
+      visitedFrames.add(hostFrame);
+      if (closestAcrossShadow(hostFrame, CAPTCHA_WIDGET_SELECTORS)) return true;
+      if (CAPTCHA_PATTERN.test(collectNodeSignals(hostFrame))) return true;
+      hostFrame = getHostFrameElement(hostFrame);
+    }
 
     // Block elements containing any CAPTCHA widget descendants (light or open shadow DOM)
     try {
@@ -1941,9 +2087,24 @@
       if (elements.length >= 120) break;
     }
 
-    const textPreview = includeText
-      ? cleanText(document.body?.innerText || '', 4500)
-      : '';
+    let textPreview = '';
+    if (includeText) {
+      const textParts = [];
+      const mainText = cleanText(document.body?.innerText || '', 4500);
+      if (mainText) textParts.push(mainText);
+      if (mainText.length < 4500) {
+        const roots = collectRoots(document);
+        for (let i = 0; i < roots.length; i++) {
+          const r = roots[i];
+          if (!r || r === document || r.nodeType !== 9) continue;
+          const hostFrame = getHostFrameElement(r);
+          if (hostFrame && (!isVisible(hostFrame) || isCaptchaElement(hostFrame))) continue;
+          const frameText = cleanText(r.body?.innerText || '', 1500);
+          if (frameText) textParts.push(frameText);
+        }
+      }
+      textPreview = cleanText(textParts.join(' '), 4500);
+    }
 
     return {
       ok: true,
@@ -1995,13 +2156,21 @@
   }
 
   function setNativeValue(el, value) {
+    const view = getNodeWindow(el);
     let proto = null;
-    if (el instanceof HTMLInputElement) {
-      proto = HTMLInputElement.prototype;
-    } else if (el instanceof HTMLTextAreaElement) {
-      proto = HTMLTextAreaElement.prototype;
-    } else if (el instanceof HTMLSelectElement) {
-      proto = HTMLSelectElement.prototype;
+    if (isHtmlElementOf(el, 'HTMLInputElement')) {
+      const ctor = typeof view?.HTMLInputElement === 'function' ? view.HTMLInputElement : HTMLInputElement;
+      proto = ctor.prototype;
+    } else if (isHtmlElementOf(el, 'HTMLTextAreaElement')) {
+      const ctor =
+        typeof view?.HTMLTextAreaElement === 'function'
+          ? view.HTMLTextAreaElement
+          : HTMLTextAreaElement;
+      proto = ctor.prototype;
+    } else if (isHtmlElementOf(el, 'HTMLSelectElement')) {
+      const ctor =
+        typeof view?.HTMLSelectElement === 'function' ? view.HTMLSelectElement : HTMLSelectElement;
+      proto = ctor.prototype;
     } else {
       return false;
     }
@@ -2016,32 +2185,63 @@
   }
 
   async function scrollIntoViewAndSettle(el, expectedGen) {
-    const r = el.getBoundingClientRect();
+    const vw = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1280;
+    const vh = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
+    const r = getElementViewportRect(el);
     const inView =
       r.top >= 24 &&
-      r.bottom <= window.innerHeight - 24 &&
+      r.bottom <= vh - 24 &&
       r.left >= 0 &&
-      r.right <= window.innerWidth;
+      r.right <= vw;
     if (inView) return abortGeneration === expectedGen;
 
-    try {
-      el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
-    } catch {
-      try {
-        el.scrollIntoView({ block: 'center' });
-      } catch {
-        // Ignore if element cannot be scrolled
+    // Bring enclosing same-origin iframe(s) into view before scrolling the inner element
+    const hostFrames = [];
+    let curFrame = getHostFrameElement(el);
+    const visitedFrames = new Set();
+    while (curFrame && !visitedFrames.has(curFrame)) {
+      visitedFrames.add(curFrame);
+      hostFrames.unshift(curFrame);
+      curFrame = getHostFrameElement(curFrame);
+    }
+    for (let i = 0; i < hostFrames.length; i++) {
+      const frame = hostFrames[i];
+      const fr = getElementViewportRect(frame);
+      const frameInView = fr.top >= 0 && fr.bottom <= vh && fr.left >= 0 && fr.right <= vw;
+      if (!frameInView && typeof frame.scrollIntoView === 'function') {
+        try {
+          frame.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+        } catch {
+          try {
+            frame.scrollIntoView({ block: 'center' });
+          } catch {
+            // Ignore if frame cannot be scrolled
+          }
+        }
       }
     }
 
-    let prevTop = el.getBoundingClientRect().top;
-    let prevLeft = el.getBoundingClientRect().left;
+    if (typeof el.scrollIntoView === 'function') {
+      try {
+        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+      } catch {
+        try {
+          el.scrollIntoView({ block: 'center' });
+        } catch {
+          // Ignore if element cannot be scrolled
+        }
+      }
+    }
+
+    let prevRect = getElementViewportRect(el);
+    let prevTop = prevRect.top;
+    let prevLeft = prevRect.left;
     let stableCount = 0;
     const deadline = Date.now() + 300;
     while (Date.now() < deadline) {
       const ok = await sleepAbortable(32, expectedGen);
       if (!ok) return false;
-      const cur = el.getBoundingClientRect();
+      const cur = getElementViewportRect(el);
       if (Math.abs(cur.top - prevTop) < 1 && Math.abs(cur.left - prevLeft) < 1) {
         stableCount += 1;
         if (stableCount >= 2) break;
@@ -2057,7 +2257,8 @@
   function isScrollableContainer(el) {
     if (!el || el.nodeType !== 1 || isIgnoredNode(el)) return false;
     if (!isVisible(el)) return false;
-    const style = window.getComputedStyle(el);
+    const view = getNodeWindow(el);
+    const style = view.getComputedStyle(el);
     const oy = style.overflowY;
     if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') return false;
     return el.scrollHeight > el.clientHeight + 2;
@@ -2065,10 +2266,17 @@
 
   function findScrollableContainer(startEl) {
     if (startEl) {
+      const ownerDoc = startEl.ownerDocument || document;
       let cur = startEl;
-      while (cur && cur.nodeType === 1 && cur !== document.documentElement && cur !== document.body) {
+      while (cur && cur.nodeType === 1 && cur !== ownerDoc.documentElement && cur !== ownerDoc.body) {
         if (isScrollableContainer(cur)) return cur;
         cur = getParentAcrossShadow(cur);
+      }
+      if (ownerDoc !== document) {
+        const frameScrollEl = ownerDoc.scrollingElement || ownerDoc.documentElement;
+        if (frameScrollEl && frameScrollEl.scrollHeight > frameScrollEl.clientHeight + 2) {
+          return frameScrollEl;
+        }
       }
       return null;
     }
@@ -2096,6 +2304,16 @@
   }
 
   function dispatchClickSequence(el) {
+    const view = getNodeWindow(el);
+    const PointerEventCtor =
+      typeof view?.PointerEvent === 'function'
+        ? view.PointerEvent
+        : typeof PointerEvent === 'function'
+          ? PointerEvent
+          : null;
+    const MouseEventCtor =
+      typeof view?.MouseEvent === 'function' ? view.MouseEvent : MouseEvent;
+
     const rect = el.getBoundingClientRect();
     const clientX = Math.round(rect.left + rect.width * 0.5);
     const clientY = Math.round(rect.top + rect.height * 0.5);
@@ -2103,17 +2321,19 @@
       bubbles: true,
       cancelable: true,
       composed: true,
-      view: window,
+      view,
       button: 0,
       buttons: 1,
       clientX,
       clientY,
     };
 
-    if (typeof PointerEvent === 'function') {
-      el.dispatchEvent(new PointerEvent('pointerdown', { ...mouseInit, pointerId: 1, isPrimary: true }));
+    if (PointerEventCtor) {
+      el.dispatchEvent(
+        new PointerEventCtor('pointerdown', { ...mouseInit, pointerId: 1, isPrimary: true })
+      );
     }
-    el.dispatchEvent(new MouseEvent('mousedown', mouseInit));
+    el.dispatchEvent(new MouseEventCtor('mousedown', mouseInit));
 
     if (typeof el.focus === 'function') {
       try {
@@ -2123,17 +2343,22 @@
       }
     }
 
-    if (typeof PointerEvent === 'function') {
+    if (PointerEventCtor) {
       el.dispatchEvent(
-        new PointerEvent('pointerup', { ...mouseInit, buttons: 0, pointerId: 1, isPrimary: true })
+        new PointerEventCtor('pointerup', {
+          ...mouseInit,
+          buttons: 0,
+          pointerId: 1,
+          isPrimary: true,
+        })
       );
     }
-    el.dispatchEvent(new MouseEvent('mouseup', { ...mouseInit, buttons: 0 }));
+    el.dispatchEvent(new MouseEventCtor('mouseup', { ...mouseInit, buttons: 0 }));
 
     if (typeof el.click === 'function') {
       el.click();
     } else {
-      el.dispatchEvent(new MouseEvent('click', { ...mouseInit, buttons: 0 }));
+      el.dispatchEvent(new MouseEventCtor('click', { ...mouseInit, buttons: 0 }));
     }
   }
 
@@ -2192,8 +2417,19 @@
           };
         }
 
-        const isInput = el instanceof HTMLInputElement;
-        const isTextArea = el instanceof HTMLTextAreaElement;
+        const view = getNodeWindow(el);
+        const EventCtor = typeof view?.Event === 'function' ? view.Event : Event;
+        const InputEventCtor =
+          typeof view?.InputEvent === 'function'
+            ? view.InputEvent
+            : typeof InputEvent === 'function'
+              ? InputEvent
+              : null;
+        const KeyboardEventCtor =
+          typeof view?.KeyboardEvent === 'function' ? view.KeyboardEvent : KeyboardEvent;
+
+        const isInput = isHtmlElementOf(el, 'HTMLInputElement');
+        const isTextArea = isHtmlElementOf(el, 'HTMLTextAreaElement');
         const isEditableFormControl = isInput || isTextArea;
         const isEditableContent = Boolean(el.isContentEditable) && !isEditableFormControl;
 
@@ -2238,24 +2474,28 @@
           val = args.append ? (el.textContent || '') + incoming : incoming;
           el.textContent = val;
           try {
-            el.dispatchEvent(
-              new InputEvent('input', {
-                bubbles: true,
-                cancelable: true,
-                inputType: 'insertText',
-                data: incoming,
-              })
-            );
+            if (InputEventCtor) {
+              el.dispatchEvent(
+                new InputEventCtor('input', {
+                  bubbles: true,
+                  cancelable: true,
+                  inputType: 'insertText',
+                  data: incoming,
+                })
+              );
+            } else {
+              el.dispatchEvent(new EventCtor('input', { bubbles: true }));
+            }
           } catch {
-            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new EventCtor('input', { bubbles: true }));
           }
         } else {
           val = args.append ? (el.value || '') + incoming : incoming;
           if (!setNativeValue(el, val)) {
             return { ok: false, error: 'Failed to set value on target element.' };
           }
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
+          el.dispatchEvent(new EventCtor('input', { bubbles: true }));
+          el.dispatchEvent(new EventCtor('change', { bubbles: true }));
         }
 
         if (args.pressEnter) {
@@ -2268,19 +2508,23 @@
             cancelable: true,
             composed: true,
           };
-          const keydownEvent = new KeyboardEvent('keydown', keyInit);
+          const keydownEvent = new KeyboardEventCtor('keydown', keyInit);
           const notPrevented = el.dispatchEvent(keydownEvent);
-          el.dispatchEvent(new KeyboardEvent('keypress', keyInit));
-          el.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+          el.dispatchEvent(new KeyboardEventCtor('keypress', keyInit));
+          el.dispatchEvent(new KeyboardEventCtor('keyup', keyInit));
 
           if (notPrevented && !keydownEvent.defaultPrevented && !isTextArea && !isEditableContent) {
             const form = el.form || closestAcrossShadow(el, 'form');
-            if (form instanceof HTMLFormElement) {
+            if (isHtmlElementOf(form, 'HTMLFormElement')) {
+              const FormCtor =
+                typeof view?.HTMLFormElement === 'function'
+                  ? view.HTMLFormElement
+                  : HTMLFormElement;
               try {
-                if (typeof HTMLFormElement.prototype.requestSubmit === 'function') {
-                  HTMLFormElement.prototype.requestSubmit.call(form);
+                if (typeof FormCtor.prototype.requestSubmit === 'function') {
+                  FormCtor.prototype.requestSubmit.call(form);
                 } else {
-                  HTMLFormElement.prototype.submit.call(form);
+                  FormCtor.prototype.submit.call(form);
                 }
               } catch {
                 // Ignore submit errors on disconnected/unsubmittable forms
@@ -2314,7 +2558,7 @@
         }
 
         const el = findEl(args.agentId);
-        if (!el || !(el instanceof HTMLSelectElement)) {
+        if (!el || !isHtmlElementOf(el, 'HTMLSelectElement')) {
           return { ok: false, error: 'Select element not found.' };
         }
         if (isCaptchaElement(el, args)) {
@@ -2354,9 +2598,11 @@
             // Ignore focus error
           }
         }
+        const view = getNodeWindow(el);
+        const EventCtor = typeof view?.Event === 'function' ? view.Event : Event;
         setNativeValue(el, match.value);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new EventCtor('input', { bubbles: true }));
+        el.dispatchEvent(new EventCtor('change', { bubbles: true }));
         return { ok: true, selected: match.text.trim(), value: match.value };
       }
 

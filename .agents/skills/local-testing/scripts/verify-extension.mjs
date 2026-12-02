@@ -2107,6 +2107,563 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
   );
 });
 
+// 10. Behavioral VM tests: Shadow DOM & same-origin iframe indexing/actions/offsets/CAPTCHA (Issue #5)
+await check('Issue #5 VM tests (same-origin iframe + nested Shadow DOM, cross-origin SecurityError skip, actions, viewport offsets & CAPTCHA)', async () => {
+  const contentSource = readRepoFile('content.js');
+  let contentOnMessage = null;
+  const consoleErrors = [];
+
+  class FrameFakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.realm = 'top';
+      Object.assign(this, init);
+    }
+  }
+  class ChildFakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.realm = 'child-iframe';
+      Object.assign(this, init);
+    }
+  }
+
+  class CrossFrameShadowRoot {
+    constructor(host, ownerDoc) {
+      this.nodeType = 11;
+      this.host = host;
+      this.ownerDocument = ownerDoc;
+      this.children = [];
+    }
+    appendChild(child) {
+      this.children.push(child);
+      child.parentElement = null;
+      child._rootNode = this;
+      child.ownerDocument = this.ownerDocument;
+      child.isConnected = true;
+      return child;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (matchesSelector(c, sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+
+  class ChildShadowRoot extends CrossFrameShadowRoot {}
+
+  function matchesSingleSelector(el, rawSel) {
+    const sel = rawSel.trim();
+    if (!sel) return false;
+    if (sel === '*') return true;
+    if (sel === '[data-browserpilot-id]') return el.hasAttribute('data-browserpilot-id');
+    const bpIdMatch = sel.match(/^\[data-browserpilot-id="([^"]+)"\]$/);
+    if (bpIdMatch) return el.getAttribute('data-browserpilot-id') === bpIdMatch[1];
+    if (sel.startsWith('#')) return el.id === sel.slice(1);
+    if (sel.startsWith('.')) {
+      return (el.attrs.class || '').split(/\s+/).includes(sel.slice(1));
+    }
+    if (sel === 'iframe[title*="captcha" i]') {
+      return el.tagName === 'IFRAME' && /captcha/i.test(el.getAttribute('title') || '');
+    }
+    if (sel === '[data-sitekey]') return el.hasAttribute('data-sitekey');
+    if (sel === 'a[href]') return el.tagName === 'A' && el.hasAttribute('href');
+    if (sel === '[contenteditable]:not([contenteditable="false"])') return Boolean(el.isContentEditable);
+    if (/^[a-z0-9-]+$/i.test(sel)) return el.tagName === sel.toUpperCase();
+    return false;
+  }
+
+  function matchesSelector(el, sel) {
+    return String(sel)
+      .split(',')
+      .some((part) => matchesSingleSelector(el, part));
+  }
+
+  class CrossFrameEl {
+    constructor(tag, attrs = {}, rect = null, ownerDoc = null, ns = null) {
+      this.nodeType = 1;
+      this.isConnected = true;
+      this.tagName = tag.toUpperCase();
+      this.namespaceURI = ns;
+      this.attrs = { ...attrs };
+      this.id = attrs.id || '';
+      this.type = attrs.type || '';
+      this._value = attrs.value || '';
+      this.name = attrs.name || '';
+      this.innerText = attrs.text || '';
+      this.textContent = attrs.text || '';
+      this.style = {};
+      this.dataset = {};
+      this.children = [];
+      this.parentElement = null;
+      this.ownerDocument = ownerDoc;
+      this._rootNode = null;
+      this.shadowRoot = null;
+      this.listeners = {};
+      this.dispatchedEvents = [];
+      this._rect = rect || { width: 120, height: 32, top: 20, left: 20, right: 140, bottom: 52 };
+      this.clientLeft = 0;
+      this.clientTop = 0;
+      this.offsetWidth = this._rect.width;
+      this.scrollHeight = 400;
+      this.clientHeight = 400;
+      this.scrollTop = 0;
+      this.options = [];
+      this.disabled = Boolean(attrs.disabled);
+      this.readOnly = Boolean(attrs.readOnly);
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v);
+    }
+    get attributes() {
+      return Object.entries(this.attrs).map(([name, value]) => ({ name, value: String(value) }));
+    }
+    getRootNode() {
+      return this._rootNode || this.ownerDocument || topDoc;
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === 'id') this.id = String(v);
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    hasAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k);
+    }
+    matches(sel) {
+      return matchesSelector(this, sel);
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    getBoundingClientRect() {
+      return { ...this._rect };
+    }
+    checkVisibility() {
+      return this._rect.width > 0 && this._rect.height > 0;
+    }
+    scrollIntoView() {}
+    focus() {}
+    click() {
+      this.dispatchedEvents.push({ type: 'native-click' });
+    }
+    dispatchEvent(evt) {
+      this.dispatchedEvents.push(evt);
+      for (const fn of this.listeners[evt.type] || []) fn(evt);
+      return true;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners[type]) this.listeners[type] = [];
+      this.listeners[type].push(fn);
+    }
+    appendChild(child) {
+      this.children.push(child);
+      child.parentElement = this;
+      child._rootNode = this._rootNode;
+      if (this.ownerDocument) child.ownerDocument = this.ownerDocument;
+      child.isConnected = true;
+      return child;
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      for (const n of nodes) this.appendChild(n);
+    }
+    remove() {
+      this.isConnected = false;
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+    }
+    attachShadow() {
+      const sr = new CrossFrameShadowRoot(this, this.ownerDocument || topDoc);
+      this.shadowRoot = sr;
+      return sr;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (matchesSelector(c, sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+
+  class TopInputEl extends CrossFrameEl {}
+  class TopTextAreaEl extends CrossFrameEl {}
+  class TopSelectEl extends CrossFrameEl {}
+  class TopFormEl extends CrossFrameEl {}
+
+  // Distinct realm constructors for the same-origin iframe
+  class ChildInputEl extends CrossFrameEl {}
+  let childInputNativeSetterCalled = false;
+  Object.defineProperty(ChildInputEl.prototype, 'value', {
+    configurable: true,
+    get() {
+      return this._value;
+    },
+    set(v) {
+      childInputNativeSetterCalled = true;
+      this._value = String(v);
+    },
+  });
+  class ChildTextAreaEl extends CrossFrameEl {}
+  class ChildSelectEl extends CrossFrameEl {}
+  let childSelectNativeSetterCalled = false;
+  Object.defineProperty(ChildSelectEl.prototype, 'value', {
+    configurable: true,
+    get() {
+      return this._value;
+    },
+    set(v) {
+      childSelectNativeSetterCalled = true;
+      this._value = String(v);
+    },
+  });
+  class ChildFormEl extends CrossFrameEl {}
+
+  function createFakeDocument(title, view) {
+    const html = new CrossFrameEl('html');
+    const body = new CrossFrameEl('body', { text: title + ' body' });
+    const doc = {
+      nodeType: 9,
+      title,
+      defaultView: view,
+      documentElement: html,
+      body,
+      createElement: (tag) => new CrossFrameEl(tag, {}, null, doc),
+      createElementNS: (ns, tag) => new CrossFrameEl(tag, {}, null, doc, ns),
+      getElementById: (id) => html.querySelector(`#${id}`),
+      querySelector: (sel) => html.querySelector(sel),
+      querySelectorAll: (sel) => html.querySelectorAll(sel),
+    };
+    html.ownerDocument = doc;
+    body.ownerDocument = doc;
+    html.appendChild(body);
+    return doc;
+  }
+
+  // Build top document + same-origin iframe + cross-origin iframe + CAPTCHA iframe
+  const topDoc = createFakeDocument('Host Page', null);
+
+  // Same-origin iframe positioned at (left: 200, top: 150) with 2px border and 4px padding
+  const sameOriginIframe = new CrossFrameEl(
+    'iframe',
+    { id: 'same-origin-frame' },
+    { left: 200, top: 150, width: 500, height: 320, right: 700, bottom: 470 },
+    topDoc,
+  );
+  sameOriginIframe.clientLeft = 2;
+  sameOriginIframe.clientTop = 2;
+
+  const childWin = {
+    frameElement: sameOriginIframe,
+    Event: ChildFakeEvent,
+    MouseEvent: ChildFakeEvent,
+    PointerEvent: ChildFakeEvent,
+    KeyboardEvent: ChildFakeEvent,
+    InputEvent: ChildFakeEvent,
+    ShadowRoot: ChildShadowRoot,
+    HTMLInputElement: ChildInputEl,
+    HTMLTextAreaElement: ChildTextAreaEl,
+    HTMLSelectElement: ChildSelectEl,
+    HTMLFormElement: ChildFormEl,
+    getComputedStyle: () => ({
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      overflow: 'visible',
+      overflowY: 'visible',
+      paddingLeft: '0px',
+      paddingTop: '0px',
+    }),
+  };
+  const childDoc = createFakeDocument('Same-Origin Child', childWin);
+  sameOriginIframe.contentDocument = childDoc;
+
+  // Populate same-origin iframe: input, select, extract item, and nested Shadow DOM button
+  const iframeInput = new ChildInputEl(
+    'input',
+    { id: 'child-input', name: 'child_note', type: 'text', value: '' },
+    { left: 30, top: 40, width: 180, height: 32, right: 210, bottom: 72 },
+    childDoc,
+  );
+  const iframeSelect = new ChildSelectEl(
+    'select',
+    { id: 'child-select', name: 'child_priority', value: 'low' },
+    { left: 30, top: 90, width: 140, height: 32, right: 170, bottom: 122 },
+    childDoc,
+  );
+  iframeSelect.options = [
+    { value: 'low', text: 'Low', disabled: false },
+    { value: 'high', text: 'High Priority', disabled: false },
+  ];
+  const iframeExtractItem = new CrossFrameEl(
+    'div',
+    { class: 'iframe-extract-item', text: 'Iframe Metric 42' },
+    { left: 30, top: 140, width: 160, height: 24, right: 190, bottom: 164 },
+    childDoc,
+  );
+  const nestedShadowHost = new CrossFrameEl('div', { id: 'nested-shadow-host' }, null, childDoc);
+  const nestedShadow = new ChildShadowRoot(nestedShadowHost, childDoc);
+  nestedShadowHost.shadowRoot = nestedShadow;
+  const nestedShadowBtn = new CrossFrameEl(
+    'button',
+    { id: 'nested-shadow-btn', text: 'Nested Shadow Button' },
+    { left: 50, top: 180, width: 140, height: 32, right: 190, bottom: 212 },
+    childDoc,
+  );
+  nestedShadow.appendChild(nestedShadowBtn);
+  const ignoredIframeBtn = new CrossFrameEl(
+    'button',
+    { id: 'ignored-iframe-btn', text: 'Ignored Frame Button', 'data-browserpilot-ignore': 'true' },
+    { left: 30, top: 220, width: 120, height: 28, right: 150, bottom: 248 },
+    childDoc,
+  );
+  childDoc.body.appendChild(iframeInput);
+  childDoc.body.appendChild(iframeSelect);
+  childDoc.body.appendChild(iframeExtractItem);
+  childDoc.body.appendChild(nestedShadowHost);
+  childDoc.body.appendChild(ignoredIframeBtn);
+
+  // Cross-origin iframe whose contentDocument getter throws SecurityError
+  const crossOriginIframe = new CrossFrameEl(
+    'iframe',
+    { id: 'cross-origin-frame', src: 'https://cross-origin.example/widget' },
+    { left: 20, top: 500, width: 300, height: 120, right: 320, bottom: 620 },
+    topDoc,
+  );
+  Object.defineProperty(crossOriginIframe, 'contentDocument', {
+    get() {
+      const err = new Error('Blocked a frame with origin "https://example.com" from accessing a cross-origin frame.');
+      err.name = 'SecurityError';
+      throw err;
+    },
+  });
+
+  // Outer light DOM button
+  const outerBtn = new CrossFrameEl(
+    'button',
+    { id: 'outer-btn', text: 'Outer Button' },
+    { left: 20, top: 40, width: 120, height: 32, right: 140, bottom: 72 },
+    topDoc,
+  );
+  topDoc.body.appendChild(outerBtn);
+  topDoc.body.appendChild(sameOriginIframe);
+  topDoc.body.appendChild(crossOriginIframe);
+
+  const cSandbox = {
+    globalThis: {},
+    window: null,
+    document: topDoc,
+    location: { href: 'https://example.com/frames' },
+    innerHeight: 800,
+    innerWidth: 1280,
+    scrollX: 0,
+    scrollY: 0,
+    Event: FrameFakeEvent,
+    MouseEvent: FrameFakeEvent,
+    PointerEvent: FrameFakeEvent,
+    KeyboardEvent: FrameFakeEvent,
+    InputEvent: FrameFakeEvent,
+    ShadowRoot: CrossFrameShadowRoot,
+    CSS: { escape: (s) => String(s) },
+    Element: CrossFrameEl,
+    HTMLElement: CrossFrameEl,
+    HTMLInputElement: TopInputEl,
+    HTMLTextAreaElement: TopTextAreaEl,
+    HTMLSelectElement: TopSelectEl,
+    HTMLFormElement: TopFormEl,
+    getComputedStyle: (el) => ({
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      overflow: 'visible',
+      overflowY: 'visible',
+      paddingLeft: el === sameOriginIframe ? '4px' : '0px',
+      paddingTop: el === sameOriginIframe ? '6px' : '0px',
+    }),
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Number,
+    String,
+    Math,
+    Date,
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => (contentOnMessage = fn) },
+        sendMessage: () => Promise.resolve(),
+      },
+    },
+    console: {
+      log() {},
+      warn() {},
+      error(...args) {
+        consoleErrors.push(args.join(' '));
+      },
+    },
+  };
+  cSandbox.window = cSandbox;
+  cSandbox.globalThis = cSandbox;
+  topDoc.defaultView = cSandbox;
+  vm.runInNewContext(contentSource, cSandbox, { filename: 'content.js' });
+
+  const sendContent = (msg) =>
+    new Promise((resolve) => {
+      const ret = contentOnMessage(msg, {}, resolve);
+      if (ret === false || ret === undefined) resolve(undefined);
+    });
+
+  // (a) get_page_context indexes light DOM, same-origin iframe controls, and nested Shadow DOM inside iframe;
+  // skips cross-origin iframe SecurityError cleanly and ignores data-browserpilot-ignore="true"
+  const ctx = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'get_page_context',
+    args: { includeText: true },
+  });
+  assert.equal(ctx?.ok, true, 'get_page_context must succeed with cross-origin iframe present');
+  assert.equal(consoleErrors.length, 0, `Cross-origin iframe must not log console errors: ${JSON.stringify(consoleErrors)}`);
+  assert.ok(ctx.elements.some((e) => e.text === 'Outer Button'), 'Outer button must be indexed');
+  const childInputItem = ctx.elements.find((e) => e.name === 'child_note');
+  const childSelectItem = ctx.elements.find((e) => e.name === 'child_priority');
+  const nestedShadowBtnItem = ctx.elements.find((e) => e.text === 'Nested Shadow Button');
+  assert.ok(childInputItem, 'Same-origin iframe <input> must be indexed');
+  assert.ok(childSelectItem, 'Same-origin iframe <select> must be indexed');
+  assert.ok(nestedShadowBtnItem, 'Nested Shadow DOM button inside same-origin iframe must be indexed');
+  assert.ok(
+    !ctx.elements.some((e) => e.text === 'Ignored Frame Button'),
+    'data-browserpilot-ignore="true" inside iframe must not be indexed',
+  );
+
+  // (b) type_text inside same-origin iframe uses child realm native setter & Event constructor,
+  // and aligns overlay highlight with cumulative iframe offset (200 + 2 + 4 + 30 = 236, 150 + 2 + 6 + 40 = 198)
+  const typeRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'type_text',
+    args: { agentId: childInputItem.id, text: 'Hello Iframe' },
+  });
+  assert.equal(typeRes?.ok, true, `type_text inside iframe must succeed: ${JSON.stringify(typeRes)}`);
+  assert.equal(iframeInput.value, 'Hello Iframe');
+  assert.equal(childInputNativeSetterCalled, true, 'type_text must use iframe realm HTMLInputElement native setter');
+  assert.ok(
+    iframeInput.dispatchedEvents.some((e) => e.type === 'input' && e.realm === 'child-iframe'),
+    'type_text must dispatch input Event from iframe realm',
+  );
+
+  const host = topDoc.getElementById('browserpilot-overlay-host');
+  const highlightEl = host.shadowRoot.querySelector('#highlight');
+  assert.equal(highlightEl.style.left, '233px', `Expected highlight left 236-3=233px, got ${highlightEl.style.left}`);
+  assert.equal(highlightEl.style.top, '195px', `Expected highlight top 198-3=195px, got ${highlightEl.style.top}`);
+
+  // (c) select_option inside same-origin iframe uses child realm HTMLSelectElement native setter
+  const selRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'select_option',
+    args: { agentId: childSelectItem.id, value: 'high' },
+  });
+  assert.equal(selRes?.ok, true, `select_option inside iframe must succeed: ${JSON.stringify(selRes)}`);
+  assert.equal(iframeSelect.value, 'high');
+  assert.equal(childSelectNativeSetterCalled, true, 'select_option must use iframe realm HTMLSelectElement native setter');
+
+  // (d) click_element on nested Shadow DOM button inside same-origin iframe dispatches child-realm events
+  // and aligns cursor to cumulative center (x = 200+2+4+50 + 70 = 326, y = 150+2+6+180 + 16 = 354)
+  const clickRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'click_element',
+    args: { agentId: nestedShadowBtnItem.id },
+  });
+  assert.equal(clickRes?.ok, true, `click_element on nested Shadow DOM button in iframe must succeed: ${JSON.stringify(clickRes)}`);
+  assert.ok(
+    nestedShadowBtn.dispatchedEvents.some((e) => e.type === 'mousedown' && e.realm === 'child-iframe'),
+    'click_element must dispatch MouseEvent from iframe realm',
+  );
+  const cursorEl = host.shadowRoot.querySelector('#cursor');
+  assert.equal(cursorEl.style.transform, 'translate3d(326px, 354px, 0)', `Unexpected cursor transform for iframe element: ${cursorEl.style.transform}`);
+
+  // (e) extract_data reaches inside same-origin iframe and aligns .extract-box with iframe offset
+  const extRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'extract_data',
+    args: { selector: '.iframe-extract-item', limit: 10 },
+  });
+  assert.equal(extRes?.ok, true, 'extract_data inside same-origin iframe must succeed');
+  assert.equal(extRes.count, 1);
+  assert.equal(extRes.items[0].text, 'Iframe Metric 42');
+  const extractBox = host.shadowRoot.querySelector('#extract-layer').children[0];
+  assert.ok(extractBox, 'Expected .extract-box for extracted iframe element');
+  assert.equal(extractBox.style.left, '234px', `Expected extract-box left 236-2=234px, got ${extractBox.style.left}`);
+  assert.equal(extractBox.style.top, '296px', `Expected extract-box top 298-2=296px, got ${extractBox.style.top}`);
+
+  // (f) CAPTCHA detection inside same-origin iframe is preserved & clicking inside CAPTCHA iframe is blocked
+  const captchaWidget = new CrossFrameEl(
+    'div',
+    { class: 'g-recaptcha', 'data-sitekey': 'frame-sitekey' },
+    { left: 10, top: 10, width: 304, height: 78, right: 314, bottom: 88 },
+    childDoc,
+  );
+  childDoc.body.appendChild(captchaWidget);
+
+  const ctxWithCaptcha = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'get_page_context',
+    args: { includeText: false },
+  });
+  assert.equal(ctxWithCaptcha?.humanVerificationRequired, true, 'Visible CAPTCHA widget inside same-origin iframe must set humanVerificationRequired: true');
+
+  const captchaBtn = new CrossFrameEl(
+    'button',
+    { id: 'inner-captcha-btn', text: 'Verify' },
+    { left: 10, top: 10, width: 100, height: 32, right: 110, bottom: 42 },
+    childDoc,
+  );
+  captchaWidget.appendChild(captchaBtn);
+  const blockedClick = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'click_element',
+    args: { selector: '#inner-captcha-btn' },
+  });
+  assert.equal(blockedClick?.ok, false, 'Clicking element inside CAPTCHA widget in iframe must be blocked');
+  assert.equal(blockedClick?.humanRequired, true, 'Blocked CAPTCHA click inside iframe must return humanRequired: true');
+
+  // Cleanup overlay timers
+  await sendContent({ type: 'BROWSERPILOT_OPERATING_UI', active: false, actionText: '' });
+});
+
 const failedCount = results.filter((r) => !r.ok).length;
 console.log(`\nSummary: ${results.length - failedCount}/${results.length} checks passed.`);
 if (failedCount > 0) process.exit(1);
