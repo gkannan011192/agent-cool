@@ -160,6 +160,21 @@ const TOOLS = [
       required: ['tabId'],
     },
   },
+  {
+    name: 'get_page_diagnostics',
+    description:
+      'Inspect captured runtime errors, unhandled promise rejections, resource load errors, and failed HTTP (>=400) resource timings on the current target tab. Requires Developer Diagnostics to be enabled in Settings.',
+    parameters: {
+      type: 'object',
+      properties: {
+        clear: {
+          type: 'boolean',
+          description: 'Clear the captured diagnostics buffer after reading (default false).',
+        },
+      },
+      required: [],
+    },
+  },
 ];
 
 const SYSTEM_PROMPT = [
@@ -171,6 +186,23 @@ const SYSTEM_PROMPT = [
   'Human verification: never attempt to solve, click, or bypass CAPTCHAs or anti-bot/human verification gates; if humanVerificationRequired or humanRequired is returned, wait for the user to complete verification and call get_page_context to re-inspect the page before continuing.',
   'Execute authorized actions autonomously and verify state changes before replying.',
 ].join(' ');
+
+function getActiveTools(runConfig) {
+  if (runConfig?.developerDiagnostics?.enabled) {
+    return TOOLS;
+  }
+  return TOOLS.filter((t) => t.name !== 'get_page_diagnostics');
+}
+
+function buildSystemPrompt(runConfig) {
+  if (!runConfig?.developerDiagnostics?.enabled) {
+    return SYSTEM_PROMPT;
+  }
+  return (
+    SYSTEM_PROMPT +
+    ' Developer Diagnostics is enabled: you may call get_page_diagnostics to inspect runtime errors, unhandled rejections, and failed network resources on allowed pages.'
+  );
+}
 
 const DEFAULTS = {
   gemini: { label: 'Gemini', model: 'gemini-4-hydrogen', baseUrl: '', needsUrl: false, needsKey: true },
@@ -189,6 +221,9 @@ const els = {
   baseUrlInput: document.getElementById('baseurl-input'),
   keyField: document.getElementById('key-field'),
   apiKeyInput: document.getElementById('apikey-input'),
+  diagnosticsEnabledInput: document.getElementById('diagnostics-enabled-input'),
+  diagnosticsLocalhostField: document.getElementById('diagnostics-localhost-field'),
+  diagnosticsLocalhostInput: document.getElementById('diagnostics-localhost-input'),
   settingsNotice: document.getElementById('settings-notice'),
   saveSettings: document.getElementById('save-settings'),
   toggleSettings: document.getElementById('toggle-settings'),
@@ -219,6 +254,10 @@ function createDefaultConfig() {
     configVersion: CONFIG_VERSION,
     provider: 'gemini',
     providers,
+    developerDiagnostics: {
+      enabled: false,
+      localhostOnly: true,
+    },
   };
 }
 
@@ -242,6 +281,41 @@ function providerSupportsKey(p) {
 function isLocalhostHostname(hostname) {
   const h = (hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost');
+}
+
+function isDiagnosticsAllowedForUrl(url, diagConfig) {
+  if (!diagConfig?.enabled) {
+    return {
+      allowed: false,
+      reason:
+        'Developer Diagnostics is disabled. Enable it in BrowserPilot Settings to capture page diagnostics.',
+    };
+  }
+  if (!url || typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
+    return {
+      allowed: false,
+      reason: 'Developer Diagnostics is only available on http:// and https:// pages.',
+    };
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return {
+      allowed: false,
+      reason: 'Unable to parse target tab URL for Developer Diagnostics.',
+    };
+  }
+  if (diagConfig.localhostOnly !== false && !isLocalhostHostname(parsed.hostname)) {
+    return {
+      allowed: false,
+      reason:
+        'Developer Diagnostics is restricted to localhost origins (localhost, 127.0.0.1, [::1]). Current host "' +
+        parsed.hostname +
+        '" is not allowed; uncheck "Localhost only" in Settings to allow all origins.',
+    };
+  }
+  return { allowed: true, reason: '' };
 }
 
 function normalizeAndMigrateConfig(raw) {
@@ -296,6 +370,14 @@ function normalizeAndMigrateConfig(raw) {
     needsPersist = true;
   }
 
+  const rawDiag = raw.developerDiagnostics;
+  if (rawDiag && typeof rawDiag === 'object') {
+    next.developerDiagnostics = {
+      enabled: Boolean(rawDiag.enabled),
+      localhostOnly: rawDiag.localhostOnly === undefined ? true : Boolean(rawDiag.localhostOnly),
+    };
+  }
+
   return { config: next, needsPersist };
 }
 
@@ -303,11 +385,16 @@ function getActiveRunConfig() {
   const provider = isValidProvider(config.provider) ? config.provider : 'gemini';
   const def = DEFAULTS[provider];
   const pCfg = config.providers[provider] || { model: def.model, baseUrl: def.baseUrl, apiKey: '' };
+  const diag = config.developerDiagnostics || { enabled: false, localhostOnly: true };
   return Object.freeze({
     provider,
     model: (pCfg.model || '').trim(),
     baseUrl: (pCfg.baseUrl || def.baseUrl || '').trim(),
     apiKey: providerSupportsKey(provider) ? (pCfg.apiKey || '').trim() : '',
+    developerDiagnostics: Object.freeze({
+      enabled: Boolean(diag.enabled),
+      localhostOnly: diag.localhostOnly !== false,
+    }),
   });
 }
 
@@ -397,7 +484,16 @@ function updateDraftNotice() {
   }
 }
 
-function renderSettingsForm(providerKey) {
+function syncDiagnosticsToggleState() {
+  if (!els.diagnosticsEnabledInput || !els.diagnosticsLocalhostInput) return;
+  const enabled = Boolean(els.diagnosticsEnabledInput.checked);
+  els.diagnosticsLocalhostInput.disabled = !enabled;
+  if (els.diagnosticsLocalhostField) {
+    els.diagnosticsLocalhostField.classList.toggle('disabled', !enabled);
+  }
+}
+
+function renderSettingsForm(providerKey, syncDiagnostics = true) {
   const p = isValidProvider(providerKey) ? providerKey : 'gemini';
   const def = DEFAULTS[p];
   const saved = config.providers[p] || { model: def.model, baseUrl: def.baseUrl, apiKey: '' };
@@ -409,6 +505,14 @@ function renderSettingsForm(providerKey) {
 
   els.baseUrlField.classList.toggle('hidden', !def.needsUrl);
   els.keyField.classList.toggle('hidden', !providerSupportsKey(p));
+
+  if (syncDiagnostics && els.diagnosticsEnabledInput && els.diagnosticsLocalhostInput) {
+    const diag = config.developerDiagnostics || { enabled: false, localhostOnly: true };
+    els.diagnosticsEnabledInput.checked = Boolean(diag.enabled);
+    els.diagnosticsLocalhostInput.checked = diag.localhostOnly !== false;
+    syncDiagnosticsToggleState();
+  }
+
   setSettingsNotice('');
   updateDraftNotice();
 }
@@ -500,10 +604,11 @@ refreshTabBanner();
 
 // Changing provider in the dropdown only updates the form draft, never mutating live config.
 els.providerSelect.addEventListener('change', () => {
-  renderSettingsForm(els.providerSelect.value);
+  renderSettingsForm(els.providerSelect.value, false);
 });
 els.baseUrlInput.addEventListener('input', updateDraftNotice);
 els.apiKeyInput.addEventListener('input', updateDraftNotice);
+els.diagnosticsEnabledInput?.addEventListener('change', syncDiagnosticsToggleState);
 
 els.toggleSettings.addEventListener('click', () => {
   const isCurrentlyHidden = els.settingsPanel.classList.contains('hidden');
@@ -533,6 +638,13 @@ els.saveSettings.addEventListener('click', () => {
 
   config.provider = p;
   config.providers[p] = { model, baseUrl, apiKey };
+  config.developerDiagnostics = {
+    enabled: Boolean(els.diagnosticsEnabledInput?.checked),
+    localhostOnly:
+      els.diagnosticsLocalhostInput !== null && els.diagnosticsLocalhostInput !== undefined
+        ? Boolean(els.diagnosticsLocalhostInput.checked)
+        : true,
+  };
   Promise.resolve(ext.storage?.local?.set({ browserpilotConfig: config })).catch(() => {});
   syncHeaderSummary();
   setSettingsNotice('');
@@ -604,6 +716,7 @@ function buildRunContext(runState) {
     targetTabId: runState.targetTabId,
     ownedTabIds: Array.from(runState.ownedTabIds),
     allowedTabIds: Array.from(runState.allowedTabIds),
+    diagnostics: runState.diagnostics || { enabled: false, localhostOnly: true },
   };
 }
 
@@ -696,18 +809,25 @@ async function execTabTool(toolName, args, tabId, runContext) {
   }
 }
 
-function setTabOperating(active, actionText, tabId) {
-  if (typeof tabId !== 'number') return;
+function setTabOperating(active, actionText, tabId, options = null) {
+  if (typeof tabId !== 'number') return Promise.resolve();
   try {
-    Promise.resolve(
-      ext.runtime?.sendMessage?.({
-        type: 'BROWSERPILOT_SET_OPERATING',
-        tabId,
-        active,
-        actionText: actionText || '',
-      })
-    ).catch(() => {});
-  } catch {}
+    const payload = {
+      type: 'BROWSERPILOT_SET_OPERATING',
+      tabId,
+      active,
+      actionText: actionText || '',
+    };
+    if (active && options?.diagnostics) {
+      payload.diagnostics = options.diagnostics;
+    }
+    if (active && options?.resetDiagnostics === true) {
+      payload.resetDiagnostics = true;
+    }
+    return Promise.resolve(ext.runtime?.sendMessage?.(payload)).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
 }
 
 ext.runtime?.onMessage?.addListener((msg, sender) => {
@@ -937,7 +1057,39 @@ async function executeToolWithHITL(toolName, args, runState) {
 
   stepLines.push('-> ' + toolName + ' ' + JSON.stringify(safeArgs));
   updateStepsView(view, stepLines);
-  setTabOperating(true, 'Running ' + toolName + '...', runState.targetTabId);
+  setTabOperating(true, 'Running ' + toolName + '...', runState.targetTabId, {
+    diagnostics: runState.diagnostics,
+  });
+
+  if (toolName === 'get_page_diagnostics') {
+    const diagCfg = runState.diagnostics || { enabled: false, localhostOnly: true };
+    if (!diagCfg.enabled) {
+      return {
+        result: {
+          ok: false,
+          error:
+            'Developer Diagnostics is disabled. Enable it in BrowserPilot Settings to capture page diagnostics.',
+        },
+        paused,
+      };
+    }
+    let liveUrl = runState.currentTabUrl || '';
+    if (typeof ext.tabs?.get === 'function' && typeof runState.targetTabId === 'number') {
+      try {
+        const liveTab = await ext.tabs.get(runState.targetTabId);
+        if (liveTab && (liveTab.url || liveTab.pendingUrl)) {
+          liveUrl = liveTab.url || liveTab.pendingUrl;
+        }
+      } catch {}
+    }
+    const diagCheck = isDiagnosticsAllowedForUrl(liveUrl, diagCfg);
+    if (!diagCheck.allowed) {
+      return {
+        result: { ok: false, error: diagCheck.reason },
+        paused,
+      };
+    }
+  }
 
   if (toolName === 'navigate_tab' || toolName === 'open_tab') {
     const isNewTab = toolName === 'open_tab';
@@ -1059,7 +1211,9 @@ async function executeToolWithHITL(toolName, args, runState) {
     activeTargetTabId = runState.rootTabId;
     runState.currentTabUrl = runState.tabMetaById.get(runState.rootTabId)?.url || '';
     syncPinnedTabs(runState);
-    setTabOperating(true, 'Target tab closed — returned to root tab', runState.rootTabId);
+    setTabOperating(true, 'Target tab closed — returned to root tab', runState.rootTabId, {
+      diagnostics: runState.diagnostics,
+    });
     updateRunTabBanner(runState);
     stepLines.push(
       '!! target tab ' + closedId + ' was closed; switched back to root tab ' + runState.rootTabId
@@ -1100,7 +1254,14 @@ async function executeToolWithHITL(toolName, args, runState) {
       if (typeof oldTarget === 'number' && oldTarget !== newTabId) {
         setTabOperating(false, '', oldTarget);
       }
-      setTabOperating(true, 'Opened new tab', newTabId);
+      if (runState.diagnostics?.enabled) {
+        await setTabOperating(true, 'Opened new tab', newTabId, {
+          diagnostics: runState.diagnostics,
+          resetDiagnostics: true,
+        });
+      } else {
+        setTabOperating(true, 'Opened new tab', newTabId);
+      }
       syncPinnedTabs(runState);
       updateRunTabBanner(runState);
     } else if (toolName === 'switch_tab' && typeof result?.tabId === 'number') {
@@ -1117,7 +1278,14 @@ async function executeToolWithHITL(toolName, args, runState) {
       if (typeof oldTarget === 'number' && oldTarget !== newTabId) {
         setTabOperating(false, '', oldTarget);
       }
-      setTabOperating(true, 'Switched tab', newTabId);
+      if (runState.diagnostics?.enabled) {
+        await setTabOperating(true, 'Switched tab', newTabId, {
+          diagnostics: runState.diagnostics,
+          resetDiagnostics: true,
+        });
+      } else {
+        setTabOperating(true, 'Switched tab', newTabId);
+      }
       syncPinnedTabs(runState);
       updateRunTabBanner(runState);
     } else if (toolName === 'close_tab') {
@@ -1134,10 +1302,17 @@ async function executeToolWithHITL(toolName, args, runState) {
         runState.targetTabId = nextTarget;
         activeTargetTabId = nextTarget;
         runState.currentTabUrl = runState.tabMetaById.get(nextTarget)?.url || '';
-        setTabOperating(true, 'Returned to tab', nextTarget);
+        setTabOperating(true, 'Returned to tab', nextTarget, {
+          diagnostics: runState.diagnostics,
+        });
         updateRunTabBanner(runState);
       }
       syncPinnedTabs(runState);
+    } else if (toolName === 'navigate_tab' && runState.diagnostics?.enabled) {
+      await setTabOperating(true, 'Page loaded', runState.targetTabId, {
+        diagnostics: runState.diagnostics,
+        resetDiagnostics: true,
+      });
     }
   }
 
@@ -1743,6 +1918,7 @@ async function runAgent(promptText) {
     fatalStop: false,
     dismissedChallengeTextKeys: new Set(),
     tokenUsage: createTokenUsageState(),
+    diagnostics: runConfig.developerDiagnostics || { enabled: false, localhostOnly: true },
   };
 
   renderTokenUsage(runState.tokenUsage);
@@ -1835,10 +2011,21 @@ async function runAgent(promptText) {
     }
 
     els.stepStatus.textContent = 'Running autonomously...';
-    setTabOperating(true, 'Inspecting tab...', runState.targetTabId);
+    if (runState.diagnostics?.enabled) {
+      await setTabOperating(true, 'Inspecting tab...', runState.targetTabId, {
+        diagnostics: runState.diagnostics,
+        resetDiagnostics: true,
+      });
+      throwIfAborted(signal);
+    } else {
+      setTabOperating(true, 'Inspecting tab...', runState.targetTabId);
+    }
+
+    const activeTools = getActiveTools(runConfig);
+    const systemPrompt = buildSystemPrompt(runConfig);
 
     if (runConfig.provider === 'gemini') {
-      const geminiFunctionDeclarations = TOOLS.map((t) => {
+      const geminiFunctionDeclarations = activeTools.map((t) => {
         const hasProps =
           t.parameters?.properties && Object.keys(t.parameters.properties).length > 0;
         return hasProps
@@ -1872,7 +2059,7 @@ async function runAgent(promptText) {
             },
             signal,
             body: JSON.stringify({
-              systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+              systemInstruction: { parts: [{ text: systemPrompt }] },
               contents: pruneGeminiContents(contents),
               tools: [{ functionDeclarations: geminiFunctionDeclarations }],
             }),
@@ -1972,8 +2159,8 @@ async function runAgent(promptText) {
           body: JSON.stringify({
             model: runConfig.model,
             max_tokens: 4096,
-            system: SYSTEM_PROMPT,
-            tools: TOOLS.map((t) => ({
+            system: systemPrompt,
+            tools: activeTools.map((t) => ({
               name: t.name,
               description: t.description,
               input_schema: t.parameters,
@@ -2053,7 +2240,7 @@ async function runAgent(promptText) {
       const endpoint = runConfig.baseUrl || def.baseUrl;
       const shouldSendAuth = providerSupportsKey(runConfig.provider) && Boolean(runConfig.apiKey);
       const messages = [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt },
         ...conversationHistory.map((m) => ({ role: m.role, content: m.text })),
         { role: 'user', content: promptText },
       ];
@@ -2076,7 +2263,7 @@ async function runAgent(promptText) {
           body: JSON.stringify({
             model: runConfig.model,
             messages: pruneOpenAIMessages(messages),
-            tools: TOOLS.map((t) => ({ type: 'function', function: t })),
+            tools: activeTools.map((t) => ({ type: 'function', function: t })),
           }),
         });
         const data = await parseJsonResponse(res, def.label);

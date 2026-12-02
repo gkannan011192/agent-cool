@@ -40,6 +40,10 @@ const CAPTURE_ISSUE12_ARG = process.argv.find((a) => a.startsWith('--capture-iss
 const CAPTURE_ISSUE12_DIR = CAPTURE_ISSUE12_ARG
   ? CAPTURE_ISSUE12_ARG.slice('--capture-issue12-dir='.length)
   : '';
+const CAPTURE_ISSUE16_ARG = process.argv.find((a) => a.startsWith('--capture-issue16-dir='));
+const CAPTURE_ISSUE16_DIR = CAPTURE_ISSUE16_ARG
+  ? CAPTURE_ISSUE16_ARG.slice('--capture-issue16-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -175,6 +179,9 @@ function startFixtureServer() {
     tokenPruningRequestMessages: null,
     holdTokenPruningMidRun: null,
     releaseTokenPruningMidRun: null,
+    diagnostics: {},
+    holdDiagnosticsMidRun: null,
+    releaseDiagnosticsMidRun: null,
   };
 
   const HOME_HTML = `<!doctype html>
@@ -254,6 +261,26 @@ function startFixtureServer() {
 <body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 32px;">
   <h1>User Private Tab</h1>
   <p id="user-tab-secret">Opened manually by the user — requires HITL approval before the agent may switch to it.</p>
+</body>
+</html>`;
+
+  const DIAGNOSTICS_HTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Diagnostics Local Fixture</title></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 28px;">
+  <h1>Local Dev App Diagnostics Fixture</h1>
+  <p id="diag-status">Ready</p>
+  <button id="trigger-diag-errors" type="button">Trigger Dev Errors</button>
+  <script>
+    document.getElementById('trigger-diag-errors').addEventListener('click', () => {
+      document.getElementById('diag-status').textContent = 'Triggered';
+      fetch('/api/diag-fail?api_key=leakme123&safe=ok').catch(() => {});
+      setTimeout(() => {
+        throw new Error('DIAG_RUNTIME_BOOM token=supersecret123');
+      }, 10);
+      Promise.reject(new Error('DIAG_REJECTION_BOOM api_key=sk_live_999'));
+    });
+  </script>
 </body>
 </html>`;
 
@@ -445,6 +472,53 @@ function startFixtureServer() {
       return finalMsg('NO_USAGE_OK: completed without usage metadata.');
     }
 
+    // Scenario L: Developer Diagnostics disabled -> tool omitted & direct invocation gated cleanly
+    if (userPrompt.includes('[DIAG_DISABLED]')) {
+      if (toolMsgs.length === 0) {
+        state.diagnostics.disabledTools = (body.tools || []).map((t) => t.function?.name);
+        return toolCall('dd1', 'get_page_diagnostics', {});
+      }
+      state.diagnostics.disabledResult = JSON.parse(toolMsgs[0].content);
+      return finalMsg('DIAG_DISABLED_OK: ' + toolMsgs[0].content);
+    }
+
+    // Scenario M: Developer Diagnostics enabled on 127.0.0.1 -> trigger errors, capture, verify redaction & clear
+    if (userPrompt.includes('[DIAG_ENABLED]')) {
+      if (toolMsgs.length === 0) {
+        state.diagnostics.enabledTools = (body.tools || []).map((t) => t.function?.name);
+        return toolCall('de1', 'get_page_context', { includeText: true });
+      }
+      if (toolMsgs.length === 1) {
+        const ctx = JSON.parse(toolMsgs[0].content);
+        const btn = ctx.elements.find((e) => e.text === 'Trigger Dev Errors');
+        return {
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  { id: 'de2', type: 'function', function: { name: 'click_element', arguments: JSON.stringify({ agentId: btn.id }) } },
+                  { id: 'de3', type: 'function', function: { name: 'wait_briefly', arguments: JSON.stringify({ ms: 350 }) } },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (toolMsgs.length === 3) {
+        return toolCall('de4', 'get_page_diagnostics', { clear: true });
+      }
+      if (toolMsgs.length === 4) {
+        state.diagnostics.captured = JSON.parse(toolMsgs[3].content);
+        return toolCall('de5', 'get_page_diagnostics', {});
+      }
+      state.diagnostics.afterClear = JSON.parse(toolMsgs[4].content);
+      return finalMsg(
+        'DIAG_ENABLED_SUCCESS: captured redacted runtime error, unhandled promise rejection, and HTTP 500 resource failure.',
+      );
+    }
+
     return finalMsg('OK');
   }
 
@@ -474,6 +548,9 @@ function startFixtureServer() {
         }
         if (userPrompt.includes('[TOKEN_PRUNING]') && toolMsgs.length === 2 && state.holdTokenPruningMidRun) {
           await state.holdTokenPruningMidRun;
+        }
+        if (userPrompt.includes('[DIAG_ENABLED]') && toolMsgs.length === 3 && state.holdDiagnosticsMidRun) {
+          await state.holdDiagnosticsMidRun;
         }
         if (state.slowToolDelayMs > 0) {
           await new Promise((r) => setTimeout(r, state.slowToolDelayMs));
@@ -506,6 +583,18 @@ function startFixtureServer() {
     if (req.url === '/user-tab') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(USER_TAB_HTML);
+      return;
+    }
+
+    if (req.url === '/diagnostics-fixture') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(DIAGNOSTICS_HTML);
+      return;
+    }
+
+    if (req.url.startsWith('/api/diag-fail')) {
+      res.writeHead(500, { ...cors, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'simulated server failure' }));
       return;
     }
 
@@ -605,9 +694,17 @@ try {
   browser = await launchBrowser();
   const { cdp } = browser;
   const exceptions = [];
+  let allowDiagnosticsFixtureExceptions = false;
 
   cdp.on('Runtime.exceptionThrown', (params, sid) => {
-    exceptions.push({ sid, text: params.exceptionDetails?.exception?.description || params.exceptionDetails?.text });
+    const text = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || '';
+    if (
+      allowDiagnosticsFixtureExceptions &&
+      (text.includes('DIAG_RUNTIME_BOOM') || text.includes('DIAG_REJECTION_BOOM'))
+    ) {
+      return;
+    }
+    exceptions.push({ sid, text });
   });
 
   // Load unpacked extension via CDP Extensions.loadUnpacked
@@ -1247,7 +1344,181 @@ try {
     assert.equal(hiddenWithoutUsage, true, 'Token meter must remain hidden when endpoint omits usage');
   });
 
-  // TEST 9: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
+  // TEST 9: Developer Diagnostics opt-in settings, disabled gating, and live 127.0.0.1 error/rejection/resource capture
+  await test('Live Chrome: Developer Diagnostics opt-in gating, 127.0.0.1 error/rejection/resource capture & redaction', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/diagnostics-fixture' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'Diagnostics Local Fixture'`),
+      { label: '/diagnostics-fixture load' },
+    );
+
+    const captureIssue16Frame = async (filename) => {
+      if (!CAPTURE_ISSUE16_DIR) return;
+      fs.mkdirSync(CAPTURE_ISSUE16_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, panelSession);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE16_DIR, filename), Buffer.from(data, 'base64'));
+    };
+
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+
+    // 9a. Verify defaults in Settings (disabled by default, localhostOnly checked & disabled)
+    await cdp.eval(panelSession, `document.getElementById('toggle-settings').click()`);
+    const defaultDiagUi = await cdp.eval(
+      panelSession,
+      `({
+        enabledChecked: document.getElementById('diagnostics-enabled-input').checked,
+        localhostChecked: document.getElementById('diagnostics-localhost-input').checked,
+        localhostDisabled: document.getElementById('diagnostics-localhost-input').disabled,
+      })`,
+    );
+    assert.equal(defaultDiagUi.enabledChecked, false, 'Developer Diagnostics toggle must default to unchecked');
+    assert.equal(defaultDiagUi.localhostChecked, true, 'Localhost only toggle must default to checked');
+    assert.equal(defaultDiagUi.localhostDisabled, true, 'Localhost only toggle must be disabled when diagnostics is off');
+
+    // Close settings and verify disabled mode omits tool and rejects direct get_page_diagnostics calls cleanly
+    await cdp.eval(panelSession, `document.getElementById('toggle-settings').click()`);
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[DIAG_DISABLED] Check diagnostics while disabled';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('DIAG_DISABLED_OK')`),
+      { timeoutMs: 12000, label: 'DIAG_DISABLED_OK in chat log' },
+    );
+    assert.ok(
+      !fixture.state.diagnostics.disabledTools.includes('get_page_diagnostics'),
+      'get_page_diagnostics must be omitted from tool schemas when disabled',
+    );
+    assert.equal(fixture.state.diagnostics.disabledResult?.ok, false, 'Disabled mode must reject get_page_diagnostics cleanly');
+    assert.ok(
+      /disabled/i.test(fixture.state.diagnostics.disabledResult?.error || ''),
+      `Expected disabled error message, got: ${JSON.stringify(fixture.state.diagnostics.disabledResult)}`,
+    );
+
+    // 9b. Enable Developer Diagnostics in Settings (keeping Localhost only checked), save, and verify persistence across reload
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('toggle-settings').click();
+        const enabledEl = document.getElementById('diagnostics-enabled-input');
+        enabledEl.checked = true;
+        enabledEl.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`,
+    );
+    const enabledDiagUi = await cdp.eval(
+      panelSession,
+      `({
+        enabledChecked: document.getElementById('diagnostics-enabled-input').checked,
+        localhostChecked: document.getElementById('diagnostics-localhost-input').checked,
+        localhostDisabled: document.getElementById('diagnostics-localhost-input').disabled,
+      })`,
+    );
+    assert.equal(enabledDiagUi.enabledChecked, true);
+    assert.equal(enabledDiagUi.localhostChecked, true);
+    assert.equal(enabledDiagUi.localhostDisabled, false, 'Localhost only toggle should become enabled when diagnostics is on');
+
+    // Scroll settings into view cleanly and capture Settings frame
+    await cdp.eval(
+      panelSession,
+      `document.getElementById('diagnostics-enabled-input').scrollIntoView({ block: 'center' })`,
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    await captureIssue16Frame('frame-01.png');
+
+    await cdp.eval(panelSession, `document.getElementById('save-settings').click()`);
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('settings-panel').classList.contains('hidden')`),
+      { label: 'settings panel closed after save' },
+    );
+
+    // Reload panel to confirm developerDiagnostics persisted in chrome.storage.local
+    await cdp.send('Page.reload', {}, panelSession);
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `document.readyState === 'complete' && document.getElementById('diagnostics-enabled-input')?.checked === true`,
+        ),
+      { label: 'reloaded sidepanel persisted Developer Diagnostics enabled' },
+    );
+
+    // 9c. Run [DIAG_ENABLED] on 127.0.0.1 fixture, trigger runtime error + unhandled rejection + 500 fetch
+    fixture.state.holdDiagnosticsMidRun = new Promise((resolve) => {
+      fixture.state.releaseDiagnosticsMidRun = resolve;
+    });
+    allowDiagnosticsFixtureExceptions = true;
+    try {
+      await cdp.eval(
+        panelSession,
+        `(() => {
+          document.getElementById('prompt-input').value = '[DIAG_ENABLED] Trigger local dev errors and inspect diagnostics';
+          document.getElementById('composer').requestSubmit();
+        })()`,
+      );
+
+      await waitFor(
+        () =>
+          cdp.eval(
+            panelSession,
+            `document.getElementById('chat-log').textContent.includes('click_element') &&
+             document.getElementById('chat-log').textContent.includes('wait_briefly')`,
+          ),
+        { timeoutMs: 12000, label: 'diagnostics mid-run tool calls' },
+      );
+      await captureIssue16Frame('frame-02.png');
+    } finally {
+      fixture.state.releaseDiagnosticsMidRun?.();
+      fixture.state.holdDiagnosticsMidRun = null;
+      fixture.state.releaseDiagnosticsMidRun = null;
+    }
+
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('DIAG_ENABLED_SUCCESS')`),
+      { timeoutMs: 15000, label: 'DIAG_ENABLED_SUCCESS in chat log' },
+    );
+    allowDiagnosticsFixtureExceptions = false;
+
+    await cdp.eval(panelSession, `(() => { const el = document.getElementById('chat-log'); el.scrollTop = el.scrollHeight; })()`);
+    await new Promise((r) => setTimeout(r, 120));
+    await captureIssue16Frame('frame-03.png');
+
+    // Verify tool declaration, captured runtime error, unhandled rejection, failed 500 resource, redaction, and clear
+    assert.ok(
+      fixture.state.diagnostics.enabledTools.includes('get_page_diagnostics'),
+      'get_page_diagnostics must be present in tool schemas when enabled',
+    );
+    const cap = fixture.state.diagnostics.captured;
+    assert.equal(cap?.ok, true, `Expected get_page_diagnostics ok: true, got ${JSON.stringify(cap)}`);
+    assert.equal(cap.cleared, true, 'Expected cleared: true');
+    assert.ok(
+      cap.errors.some((e) => e.kind === 'runtime_error' && e.message.includes('DIAG_RUNTIME_BOOM')),
+      `Expected captured runtime_error DIAG_RUNTIME_BOOM, got ${JSON.stringify(cap.errors)}`,
+    );
+    assert.ok(
+      cap.errors.some((e) => e.kind === 'unhandled_rejection' && e.message.includes('DIAG_REJECTION_BOOM')),
+      `Expected captured unhandled_rejection DIAG_REJECTION_BOOM, got ${JSON.stringify(cap.errors)}`,
+    );
+    assert.ok(
+      cap.failedResources.some((r) => r.status === 500 && r.url.includes('/api/diag-fail') && r.url.includes('api_key=[REDACTED]') && r.url.includes('safe=ok')),
+      `Expected redacted HTTP 500 failedResource, got ${JSON.stringify(cap.failedResources)}`,
+    );
+
+    const capJson = JSON.stringify(cap);
+    for (const secret of ['supersecret123', 'sk_live_999', 'leakme123']) {
+      assert.ok(!capJson.includes(secret), `Secret '${secret}' leaked in live Chrome get_page_diagnostics!`);
+    }
+
+    const afterClear = fixture.state.diagnostics.afterClear;
+    assert.equal(afterClear?.ok, true);
+    assert.equal(afterClear.errorCount, 0, 'clear: true must empty live error buffer');
+    assert.equal(afterClear.failedResourceCount, 0, 'clear: true must advance live resource cursor');
+  });
+
+  // TEST 10: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
   await test('Live Chrome: closing panel mid-run clears overlays on ALL pinned tabs via BROWSERPILOT_PIN_TABS', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(
