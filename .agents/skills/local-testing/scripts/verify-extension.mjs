@@ -1018,6 +1018,551 @@ await check('sidepanel.js VM tests (smart DOM pruning across providers & token u
   assert.equal(tokenEl.getAttribute('data-total-tokens'), null);
 });
 
+// 8. Behavioral VM tests: Developer Diagnostics (Issue #16)
+await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring buffer/redaction, tool gating & provider schemas)', async () => {
+  const sidepanelSource = readRepoFile('sidepanel.js');
+  const bgSource = readRepoFile('background.js');
+  const contentSource = readRepoFile('content.js');
+
+  // --- (a) sidepanel.js defaults, localhost hostname check, gating & provider tool schema sync ---
+  class FakeClassList {
+    constructor(initial = []) {
+      this._set = new Set(initial);
+    }
+    add(...cls) {
+      for (const c of cls) this._set.add(c);
+    }
+    remove(...cls) {
+      for (const c of cls) this._set.delete(c);
+    }
+    contains(c) {
+      return this._set.has(c);
+    }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this._set.has(c)) this._set.delete(c);
+        else this._set.add(c);
+      } else if (force) {
+        this._set.add(c);
+      } else {
+        this._set.delete(c);
+      }
+    }
+  }
+  class FakeDomEl {
+    constructor(id = '') {
+      this.id = id;
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.textContent = '';
+      this.innerHTML = '';
+      this.title = '';
+      this.style = {};
+      this.attrs = {};
+      this.children = [];
+      this.classList = new FakeClassList();
+    }
+    addEventListener() {}
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+    focus() {}
+  }
+
+  const spDomById = new Map();
+  const getSpEl = (id) => {
+    if (!spDomById.has(id)) spDomById.set(id, new FakeDomEl(id));
+    return spDomById.get(id);
+  };
+  const spSandbox = {
+    globalThis: {},
+    window: null,
+    document: {
+      getElementById: (id) => getSpEl(id),
+      createElement: (tag) => new FakeDomEl(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    chrome: {
+      storage: { local: { get: async () => ({}), set: async () => {} } },
+      runtime: {
+        connect: () => ({ postMessage: () => {}, onDisconnect: { addListener: () => {} } }),
+        onMessage: { addListener: () => {} },
+        sendMessage: async () => ({ ok: true, tab: { id: 1, title: 'Dev', url: 'http://localhost:3000/' } }),
+      },
+      tabs: { onActivated: { addListener: () => {} }, onUpdated: { addListener: () => {} } },
+    },
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Number,
+    String,
+    Math,
+    JSON,
+    Date,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  spSandbox.window = spSandbox;
+  spSandbox.globalThis = spSandbox;
+  spSandbox.window.addEventListener = () => {};
+
+  const instrumentedSp = `${sidepanelSource}\n;globalThis.__diagExports = {
+    TOOLS,
+    createDefaultConfig,
+    normalizeAndMigrateConfig,
+    isLocalhostHostname,
+    isDiagnosticsAllowedForUrl,
+    getActiveTools,
+    buildSystemPrompt,
+  };`;
+  vm.runInNewContext(instrumentedSp, spSandbox, { filename: 'sidepanel.js' });
+  const sp = spSandbox.__diagExports;
+
+  // Defaults: disabled by default, localhostOnly enabled by default
+  const defaultCfg = sp.createDefaultConfig();
+  assert.equal(defaultCfg.developerDiagnostics?.enabled, false, 'Developer Diagnostics must default to disabled (false)');
+  assert.equal(defaultCfg.developerDiagnostics?.localhostOnly, true, 'localhostOnly must default to true');
+
+  const normalizedEmpty = sp.normalizeAndMigrateConfig({}).config;
+  assert.equal(normalizedEmpty.developerDiagnostics?.enabled, false, 'normalizeAndMigrateConfig({}) must default enabled to false');
+  assert.equal(normalizedEmpty.developerDiagnostics?.localhostOnly, true, 'normalizeAndMigrateConfig({}) must default localhostOnly to true');
+
+  const normalizedAllOrigins = sp.normalizeAndMigrateConfig({
+    developerDiagnostics: { enabled: true, localhostOnly: false },
+  }).config;
+  assert.equal(normalizedAllOrigins.developerDiagnostics?.enabled, true);
+  assert.equal(normalizedAllOrigins.developerDiagnostics?.localhostOnly, false);
+
+  // Localhost hostname check
+  for (const host of ['localhost', 'LOCALHOST', '127.0.0.1', '[::1]', '::1', 'app.localhost']) {
+    assert.equal(sp.isLocalhostHostname(host), true, `Expected '${host}' to be recognized as localhost`);
+  }
+  for (const host of ['example.com', '127.0.0.2', 'evil-localhost.com', 'localhost.evil.com', '']) {
+    assert.equal(sp.isLocalhostHostname(host), false, `Expected '${host}' NOT to be recognized as localhost`);
+  }
+
+  // URL scoping & gating in sidepanel.js
+  assert.equal(
+    sp.isDiagnosticsAllowedForUrl('http://localhost:3000/', { enabled: false, localhostOnly: true }).allowed,
+    false,
+    'Disabled diagnostics must reject even on localhost',
+  );
+  for (const url of ['http://localhost:3000/app', 'http://127.0.0.1:8080/', 'http://[::1]:5173/']) {
+    assert.equal(
+      sp.isDiagnosticsAllowedForUrl(url, { enabled: true, localhostOnly: true }).allowed,
+      true,
+      `Expected ${url} allowed when localhostOnly=true`,
+    );
+  }
+  assert.equal(
+    sp.isDiagnosticsAllowedForUrl('https://example.com/app', { enabled: true, localhostOnly: true }).allowed,
+    false,
+    'Non-local hostname must be blocked when localhostOnly=true',
+  );
+  assert.equal(
+    sp.isDiagnosticsAllowedForUrl('https://example.com/app', { enabled: true, localhostOnly: false }).allowed,
+    true,
+    'Non-local hostname must be allowed when localhostOnly=false',
+  );
+  assert.equal(
+    sp.isDiagnosticsAllowedForUrl('chrome://extensions', { enabled: true, localhostOnly: false }).allowed,
+    false,
+    'Restricted chrome:// URL must always be rejected',
+  );
+
+  // Tool gating & provider schema sync (Gemini, Anthropic, OpenAI-compatible)
+  const diagTool = sp.TOOLS.find((t) => t.name === 'get_page_diagnostics');
+  assert.ok(diagTool, 'get_page_diagnostics must be declared in TOOLS');
+  assert.equal(diagTool.parameters?.type, 'object');
+  assert.equal(diagTool.parameters?.properties?.clear?.type, 'boolean');
+
+  const disabledTools = sp.getActiveTools({ developerDiagnostics: { enabled: false, localhostOnly: true } });
+  const enabledTools = sp.getActiveTools({ developerDiagnostics: { enabled: true, localhostOnly: true } });
+  assert.ok(!disabledTools.some((t) => t.name === 'get_page_diagnostics'), 'get_page_diagnostics must be omitted when disabled');
+  assert.ok(enabledTools.some((t) => t.name === 'get_page_diagnostics'), 'get_page_diagnostics must be included when enabled');
+
+  assert.ok(
+    !sp.buildSystemPrompt({ developerDiagnostics: { enabled: false } }).includes('get_page_diagnostics'),
+    'System prompt should not advertise get_page_diagnostics when disabled',
+  );
+  assert.ok(
+    sp.buildSystemPrompt({ developerDiagnostics: { enabled: true } }).includes('get_page_diagnostics'),
+    'System prompt should mention get_page_diagnostics when enabled',
+  );
+
+  // Verify all 3 provider adapters map activeTools (and not hardcoded TOOLS)
+  assert.ok(sidepanelSource.includes('const geminiFunctionDeclarations = activeTools.map('), 'Gemini adapter must use activeTools');
+  assert.ok(sidepanelSource.includes('tools: activeTools.map((t) => ({\n              name: t.name,\n              description: t.description,\n              input_schema: t.parameters,'), 'Anthropic adapter must map activeTools with input_schema');
+  assert.ok(sidepanelSource.includes("tools: activeTools.map((t) => ({ type: 'function', function: t })),"), 'OpenAI-compatible adapter must map activeTools');
+
+  // --- (b) background.js gating for get_page_diagnostics & BROWSERPILOT_SET_OPERATING ---
+  let bgOnMessage = null;
+  const bgSentToTabs = [];
+  const bgTabs = new Map([
+    [10, { id: 10, url: 'http://127.0.0.1:3000/dev', title: 'Local Dev', windowId: 1, active: true }],
+    [11, { id: 11, url: 'https://example.com/prod', title: 'Prod Site', windowId: 1, active: false }],
+    [12, { id: 12, url: 'http://[::1]:5173/', title: 'IPv6 Local', windowId: 1, active: false }],
+  ]);
+  const bgSandbox = {
+    globalThis: {},
+    chrome: {
+      runtime: {
+        id: 'ext-diag-id',
+        getURL: (p) => `chrome-extension://ext-diag-id/${p}`,
+        onInstalled: { addListener: () => {} },
+        onMessage: { addListener: (fn) => (bgOnMessage = fn) },
+        onConnect: { addListener: () => {} },
+      },
+      action: { onClicked: { addListener: () => {} } },
+      windows: {
+        WINDOW_ID_NONE: -1,
+        onFocusChanged: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+        get: async (id) => ({ id: id ?? 1, type: 'normal' }),
+      },
+      tabs: {
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} },
+        get: async (id) => {
+          const tab = bgTabs.get(id);
+          if (!tab) throw new Error(`No tab ${id}`);
+          return { ...tab };
+        },
+        query: async () => [...bgTabs.values()],
+        sendMessage: async (tabId, msg) => {
+          bgSentToTabs.push({ tabId, msg });
+          if (msg.type === 'BROWSERPILOT_PING') return { ok: true };
+          if (msg.type === 'BROWSERPILOT_DOM_ACTION' && msg.toolName === 'get_page_diagnostics') {
+            return { ok: true, errors: [], failedResources: [] };
+          }
+          return { ok: true };
+        },
+      },
+      scripting: { executeScript: async () => {} },
+      permissions: { contains: async () => true },
+    },
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Number,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  bgSandbox.globalThis = bgSandbox;
+  vm.runInNewContext(bgSource, bgSandbox, { filename: 'background.js' });
+
+  const callBg = (msg) =>
+    new Promise((resolve) => {
+      const ret = bgOnMessage(msg, { id: 'ext-diag-id' }, resolve);
+      if (ret === false || ret === undefined) resolve(undefined);
+    });
+
+  // Disabled diagnostics rejected in background.js
+  const bgDisabled = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 10,
+    runContext: { rootTabId: 10, targetTabId: 10, ownedTabIds: [], allowedTabIds: [10], diagnostics: { enabled: false, localhostOnly: true } },
+    toolName: 'get_page_diagnostics',
+    args: {},
+  });
+  assert.equal(bgDisabled?.ok, false, 'background.js must block get_page_diagnostics when disabled');
+
+  // Non-local hostname rejected when localhostOnly=true
+  const bgNonLocalBlocked = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 11,
+    runContext: { rootTabId: 11, targetTabId: 11, ownedTabIds: [], allowedTabIds: [11], diagnostics: { enabled: true, localhostOnly: true } },
+    toolName: 'get_page_diagnostics',
+    args: {},
+  });
+  assert.equal(bgNonLocalBlocked?.ok, false, 'background.js must block non-local host when localhostOnly=true');
+
+  // Non-local hostname allowed when localhostOnly=false
+  const bgNonLocalAllowed = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 11,
+    runContext: { rootTabId: 11, targetTabId: 11, ownedTabIds: [], allowedTabIds: [11], diagnostics: { enabled: true, localhostOnly: false } },
+    toolName: 'get_page_diagnostics',
+    args: {},
+  });
+  assert.equal(bgNonLocalAllowed?.ok, true, 'background.js must allow non-local host when localhostOnly=false');
+
+  // IPv6 [::1] allowed when localhostOnly=true
+  const bgIpv6Allowed = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 12,
+    runContext: { rootTabId: 12, targetTabId: 12, ownedTabIds: [], allowedTabIds: [12], diagnostics: { enabled: true, localhostOnly: true } },
+    toolName: 'get_page_diagnostics',
+    args: {},
+  });
+  assert.equal(bgIpv6Allowed?.ok, true, 'background.js must allow [::1] when localhostOnly=true');
+
+  // BROWSERPILOT_SET_OPERATING computes diagnosticsEnabled per tab URL
+  bgSentToTabs.length = 0;
+  await callBg({
+    type: 'BROWSERPILOT_SET_OPERATING',
+    tabId: 10,
+    active: true,
+    actionText: 'Inspecting',
+    diagnostics: { enabled: true, localhostOnly: true },
+    resetDiagnostics: true,
+  });
+  const localUiMsg = bgSentToTabs.find((m) => m.tabId === 10 && m.msg.type === 'BROWSERPILOT_OPERATING_UI')?.msg;
+  assert.equal(localUiMsg?.diagnosticsEnabled, true, 'Localhost tab should receive diagnosticsEnabled: true');
+  assert.equal(localUiMsg?.resetDiagnostics, true, 'resetDiagnostics should be forwarded');
+
+  bgSentToTabs.length = 0;
+  await callBg({
+    type: 'BROWSERPILOT_SET_OPERATING',
+    tabId: 11,
+    active: true,
+    actionText: 'Inspecting',
+    diagnostics: { enabled: true, localhostOnly: true },
+  });
+  const prodUiMsg = bgSentToTabs.find((m) => m.tabId === 11 && m.msg.type === 'BROWSERPILOT_OPERATING_UI')?.msg;
+  assert.equal(prodUiMsg?.diagnosticsEnabled, false, 'Non-local tab with localhostOnly=true must receive diagnosticsEnabled: false');
+
+  // --- (c) content.js capture, ring buffer (<=25), redaction, resource timing, clear & detach ---
+  let contentOnMessage = null;
+  const winListeners = { error: [], unhandledrejection: [] };
+  let fakePerfEntries = [
+    { name: 'http://localhost:3000/api/ok', initiatorType: 'fetch', responseStatus: 200, duration: 12.4 },
+    {
+      name: 'http://user:pass@localhost:3000/api/data?api_key=sk_secret_123&page=2#access_token=tok999',
+      initiatorType: 'fetch',
+      responseStatus: 500,
+      duration: 45.7,
+    },
+  ];
+
+  class FakeEl {
+    constructor(tag, attrs = {}) {
+      this.nodeType = 1;
+      this.isConnected = true;
+      this.tagName = tag.toUpperCase();
+      this.attrs = { ...attrs };
+      this.src = attrs.src || '';
+      this.href = attrs.href || '';
+      this.style = {};
+      this.children = [];
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    matches(sel) {
+      return sel.includes('data-browserpilot-ignore') && this.attrs['data-browserpilot-ignore'] === 'true';
+    }
+    closest(sel) {
+      return this.matches(sel) ? this : null;
+    }
+    remove() {}
+    appendChild(c) {
+      this.children.push(c);
+      return c;
+    }
+    attachShadow() {
+      const sr = new FakeEl('shadow-root');
+      return sr;
+    }
+    addEventListener() {}
+  }
+
+  const fakeDoc = {
+    title: 'Local Dev App',
+    body: new FakeEl('body'),
+    documentElement: new FakeEl('html'),
+    createElement: (tag) => new FakeEl(tag),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+
+  const cSandbox = {
+    globalThis: {},
+    window: null,
+    document: fakeDoc,
+    location: { href: 'http://localhost:3000/dashboard?token=page_secret_tok&tab=1' },
+    performance: {
+      getEntriesByType: (type) => (type === 'resource' ? fakePerfEntries : []),
+    },
+    addEventListener: (type, fn, capture) => {
+      if (winListeners[type]) winListeners[type].push({ fn, capture: Boolean(capture) });
+    },
+    removeEventListener: (type, fn, capture) => {
+      if (!winListeners[type]) return;
+      winListeners[type] = winListeners[type].filter((l) => !(l.fn === fn && l.capture === Boolean(capture)));
+    },
+    innerHeight: 800,
+    innerWidth: 1200,
+    scrollX: 0,
+    scrollY: 0,
+    URL,
+    CSS: { escape: (s) => String(s) },
+    Element: FakeEl,
+    HTMLElement: FakeEl,
+    HTMLInputElement: class extends FakeEl {},
+    HTMLTextAreaElement: class extends FakeEl {},
+    HTMLSelectElement: class extends FakeEl {},
+    HTMLFormElement: class extends FakeEl {},
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', overflow: 'visible' }),
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Number,
+    String,
+    Math,
+    Date,
+    encodeURIComponent,
+    decodeURIComponent,
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => (contentOnMessage = fn) },
+        sendMessage: () => Promise.resolve(),
+      },
+    },
+    console: { log() {}, warn() {}, error() {} },
+  };
+  cSandbox.window = cSandbox;
+  cSandbox.globalThis = cSandbox;
+  vm.runInNewContext(contentSource, cSandbox, { filename: 'content.js' });
+
+  const sendContent = (msg) =>
+    new Promise((resolve) => {
+      const ret = contentOnMessage(msg, {}, resolve);
+      if (ret === false || ret === undefined) resolve(undefined);
+    });
+
+  // Zero listeners when disabled on load
+  assert.equal(winListeners.error.length, 0, 'Must register zero error listeners when diagnostics disabled');
+  assert.equal(winListeners.unhandledrejection.length, 0, 'Must register zero unhandledrejection listeners when diagnostics disabled');
+
+  // Enable diagnostics capture via BROWSERPILOT_OPERATING_UI
+  await sendContent({
+    type: 'BROWSERPILOT_OPERATING_UI',
+    active: true,
+    actionText: 'Inspecting',
+    diagnosticsEnabled: true,
+    resetDiagnostics: true,
+  });
+  assert.equal(winListeners.error.length, 1, 'Should attach 1 capture-phase error listener when enabled');
+  assert.equal(winListeners.error[0].capture, true, 'error listener should use capture phase');
+  assert.equal(winListeners.unhandledrejection.length, 1, 'Should attach 1 unhandledrejection listener when enabled');
+
+  // Fire 28 runtime errors + 1 resource error + 1 ignored overlay resource error + 1 unhandledrejection (30 captured -> 25 kept, 5 dropped)
+  const errHandler = winListeners.error[0].fn;
+  const rejHandler = winListeners.unhandledrejection[0].fn;
+
+  for (let i = 1; i <= 28; i++) {
+    errHandler({
+      target: cSandbox,
+      message: `Runtime err #${i} Bearer secret_bearer_xyz password=hunter2 raw eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345`,
+      filename: `http://admin:pw@localhost:3000/app.js?apikey=livekey_${i}&v=1`,
+      lineno: 10 + i,
+      colno: 5,
+    });
+  }
+  // Ignored BrowserPilot overlay element must NOT be captured
+  errHandler({
+    target: new FakeEl('img', { src: 'http://localhost:3000/overlay.png', 'data-browserpilot-ignore': 'true' }),
+  });
+  // Real resource error
+  errHandler({
+    target: new FakeEl('script', { src: 'http://localhost:3000/chunk.js?session=sess_secret_9&v=2' }),
+  });
+  // Unhandled promise rejection
+  rejHandler({
+    reason: new Error('Fetch failed for http://localhost:3000/auth?secret=mysecret&ok=1'),
+  });
+
+  const diagRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'get_page_diagnostics',
+    args: { clear: false },
+  });
+  assert.equal(diagRes?.ok, true, 'get_page_diagnostics must succeed');
+  assert.equal(diagRes.errorCount, 25, `Ring buffer must cap at 25 entries, got ${diagRes.errorCount}`);
+  assert.equal(diagRes.errors.length, 25);
+  assert.equal(diagRes.droppedErrorCount, 5, `Expected 5 dropped errors (30 - 25), got ${diagRes.droppedErrorCount}`);
+  assert.equal(diagRes.failedResourceCount, 1, 'Expected 1 failed (>=400) resource entry');
+  assert.equal(diagRes.resourceStatusSupported, true);
+
+  // Redaction verification across entire serialized payload
+  const diagJson = JSON.stringify(diagRes);
+  for (const leaked of ['page_secret_tok', 'secret_bearer_xyz', 'hunter2', 'signature12345', 'livekey_', 'admin:pw', 'sess_secret_9', 'mysecret', 'sk_secret_123', 'tok999', 'user:pass']) {
+    assert.ok(!diagJson.includes(leaked), `Sensitive value '${leaked}' leaked in get_page_diagnostics output!`);
+  }
+  assert.ok(diagRes.url.includes('token=[REDACTED]') && diagRes.url.includes('tab=1'), `Unexpected sanitized page url: ${diagRes.url}`);
+  assert.ok(diagRes.errors.some((e) => e.kind === 'runtime_error' && e.message.includes('Bearer [REDACTED]') && e.message.includes('[REDACTED_JWT]')));
+  assert.ok(diagRes.errors.some((e) => e.kind === 'resource_error' && e.tag === 'script' && e.url.includes('session=[REDACTED]')));
+  assert.ok(diagRes.errors.some((e) => e.kind === 'unhandled_rejection' && e.message.includes('secret=[REDACTED]')));
+  assert.ok(diagRes.failedResources[0].url.includes('api_key=[REDACTED]') && diagRes.failedResources[0].url.includes('page=2'));
+  assert.equal(diagRes.failedResources[0].status, 500);
+
+  // clear: true empties buffer and advances resource cursor
+  const clearedRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'get_page_diagnostics',
+    args: { clear: true },
+  });
+  assert.equal(clearedRes.cleared, true);
+  assert.equal(clearedRes.errorCount, 25);
+
+  const afterClearRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'get_page_diagnostics',
+    args: {},
+  });
+  assert.equal(afterClearRes.errorCount, 0, 'Buffer must be empty after clear: true');
+  assert.equal(afterClearRes.droppedErrorCount, 0, 'droppedErrorCount must reset after clear: true');
+  assert.equal(afterClearRes.failedResourceCount, 0, 'Resource cursor must advance after clear: true');
+
+  // Graceful fallback when responseStatus is unavailable
+  fakePerfEntries = [{ name: 'http://localhost:3000/legacy.js', initiatorType: 'script', duration: 10 }];
+  const fallbackRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'get_page_diagnostics',
+    args: {},
+  });
+  assert.equal(fallbackRes.resourceStatusSupported, false, 'Should report resourceStatusSupported: false when responseStatus absent');
+  assert.equal(fallbackRes.failedResourceCount, 0);
+
+  // Operating end detaches listeners and clears buffer
+  await sendContent({ type: 'BROWSERPILOT_OPERATING_UI', active: false, actionText: '' });
+  assert.equal(winListeners.error.length, 0, 'Operating end must detach error listener');
+  assert.equal(winListeners.unhandledrejection.length, 0, 'Operating end must detach unhandledrejection listener');
+});
+
 const failedCount = results.filter((r) => !r.ok).length;
 console.log(`\nSummary: ${results.length - failedCount}/${results.length} checks passed.`);
 if (failedCount > 0) process.exit(1);
