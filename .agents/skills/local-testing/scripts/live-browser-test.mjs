@@ -48,6 +48,10 @@ const CAPTURE_ISSUE19_ARG = process.argv.find((a) => a.startsWith('--capture-iss
 const CAPTURE_ISSUE19_DIR = CAPTURE_ISSUE19_ARG
   ? CAPTURE_ISSUE19_ARG.slice('--capture-issue19-dir='.length)
   : '';
+const CAPTURE_ISSUE5_ARG = process.argv.find((a) => a.startsWith('--capture-issue5-dir='));
+const CAPTURE_ISSUE5_DIR = CAPTURE_ISSUE5_ARG
+  ? CAPTURE_ISSUE5_ARG.slice('--capture-issue5-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -189,6 +193,9 @@ function startFixtureServer() {
     overlayUx: {},
     overlayHolds: {},
     overlayArrived: {},
+    shadowIframes: {},
+    issue5Holds: {},
+    issue5Arrived: {},
   };
 
   const HOME_HTML = `<!doctype html>
@@ -339,6 +346,110 @@ function startFixtureServer() {
     document.getElementById('overlay-apply-btn').addEventListener('click', () => {
       document.getElementById('overlay-status').textContent = 'Saved: ' + document.getElementById('overlay-note-input').value;
     });
+  </script>
+</body>
+</html>`;
+
+  const SHADOW_IFRAME_CHILD_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Embedded Same-Origin Widget</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 0; padding: 18px; background: #ffffff; color: #0f172a; }
+    h2 { margin: 0 0 10px; font-size: 16px; color: #1e293b; }
+    .row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
+    #iframe-note-input { flex: 1; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
+    #iframe-priority { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; background: #ffffff; }
+    #iframe-save-btn { padding: 8px 14px; border-radius: 6px; border: none; background: #2563eb; color: #ffffff; font-weight: 600; font-size: 13px; cursor: pointer; }
+    #iframe-status { margin: 0 0 12px; font-size: 13px; color: #0f766e; font-weight: 600; }
+    .cards { display: flex; gap: 10px; margin-bottom: 12px; }
+    .iframe-card { flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid #e2e8f0; background: #f8fafc; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h2>Same-Origin Embedded Frame</h2>
+  <div class="row">
+    <input id="iframe-note-input" name="iframe_note" type="text" placeholder="Type inside iframe..." />
+    <select id="iframe-priority" name="iframe_priority">
+      <option value="normal">Normal</option>
+      <option value="high">High Priority</option>
+    </select>
+    <button id="iframe-save-btn" type="button">Save Inside Iframe</button>
+  </div>
+  <p id="iframe-status">Iframe ready</p>
+  <div class="cards">
+    <div class="iframe-card">Iframe Metric A: 100%</div>
+    <div class="iframe-card">Iframe Metric B: OK</div>
+  </div>
+  <div id="nested-shadow-host"></div>
+  <script>
+    document.getElementById('iframe-save-btn').addEventListener('click', () => {
+      const note = document.getElementById('iframe-note-input').value;
+      const prio = document.getElementById('iframe-priority').value;
+      document.getElementById('iframe-status').textContent = 'Saved:' + note + ':' + prio;
+    });
+    const host = document.getElementById('nested-shadow-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    const btn = document.createElement('button');
+    btn.id = 'nested-shadow-btn';
+    btn.type = 'button';
+    btn.textContent = 'Nested Shadow Confirm';
+    btn.style.cssText = 'padding:7px 12px;border-radius:6px;border:1px solid #0d9488;background:#f0fdfa;color:#0f766e;font-weight:600;cursor:pointer;';
+    btn.addEventListener('click', () => { btn.textContent = 'Nested Shadow Confirmed'; });
+    sr.appendChild(btn);
+  </script>
+</body>
+</html>`;
+
+  const SHADOW_IFRAME_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Shadow DOM &amp; Iframes Fixture</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 0; padding: 28px 36px; background: #f8fafc; color: #0f172a; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    .subtitle { margin: 0 0 20px; color: #475569; font-size: 13px; }
+    .panel { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; margin-bottom: 18px; max-width: 820px; }
+    .panel h2 { margin: 0 0 10px; font-size: 14px; color: #334155; }
+    #embedded-app { width: 100%; height: 260px; border: 2px solid #cbd5e1; border-radius: 8px; background: #ffffff; display: block; }
+    #sandboxed-frame { width: 100%; height: 64px; border: 1px dashed #94a3b8; border-radius: 8px; background: #f1f5f9; display: block; }
+  </style>
+</head>
+<body>
+  <h1>Shadow DOM &amp; Iframes Workspace</h1>
+  <p class="subtitle">Tests open Shadow DOM, same-origin iframe + nested Shadow DOM, and sandboxed cross-origin iframe isolation.</p>
+  <div class="panel">
+    <h2>1. Open Shadow DOM Widget</h2>
+    <div id="outer-shadow-host"></div>
+  </div>
+  <div class="panel">
+    <h2>2. Same-Origin Iframe (with Nested Shadow DOM)</h2>
+    <iframe id="embedded-app" src="/shadow-iframe-child" title="Same-Origin Widget"></iframe>
+  </div>
+  <div class="panel">
+    <h2>3. Sandboxed Opaque-Origin Iframe (Skipped Gracefully)</h2>
+    <iframe id="sandboxed-frame" sandbox="allow-scripts" srcdoc="<body style='font-family:sans-serif;margin:12px;color:#64748b;font-size:12px;'>Sandboxed opaque-origin iframe (inaccessible)</body>"></iframe>
+  </div>
+  <script>
+    const outerHost = document.getElementById('outer-shadow-host');
+    const outerShadow = outerHost.attachShadow({ mode: 'open' });
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;align-items:center;gap:12px;';
+    const btn = document.createElement('button');
+    btn.id = 'outer-shadow-btn';
+    btn.type = 'button';
+    btn.textContent = 'Shadow Toggle';
+    btn.style.cssText = 'padding:8px 14px;border-radius:6px;border:none;background:#0f172a;color:#ffffff;font-weight:600;cursor:pointer;';
+    const status = document.createElement('span');
+    status.id = 'outer-shadow-status';
+    status.textContent = 'Shadow idle';
+    status.style.cssText = 'font-size:13px;color:#475569;font-weight:600;';
+    btn.addEventListener('click', () => { status.textContent = 'Shadow toggled'; });
+    wrap.appendChild(btn);
+    wrap.appendChild(status);
+    outerShadow.appendChild(wrap);
   </script>
 </body>
 </html>`;
@@ -607,6 +718,46 @@ function startFixtureServer() {
       );
     }
 
+    // Scenario O: Shadow DOM + Same-Origin Iframe + Nested Shadow DOM + Sandboxed Iframe (Issue #5)
+    if (userPrompt.includes('[SHADOW_IFRAMES]')) {
+      if (toolMsgs.length === 0) {
+        return toolCall('si1', 'get_page_context', { includeText: true });
+      }
+      if (toolMsgs.length === 1) {
+        const ctx = JSON.parse(toolMsgs[0].content);
+        state.shadowIframes.context = ctx;
+        const iframeInput = ctx.elements.find((e) => e.name === 'iframe_note');
+        return toolCall('si2', 'type_text', { agentId: iframeInput.id, text: 'Iframe note verified' });
+      }
+      if (toolMsgs.length === 2) {
+        const ctx = state.shadowIframes.context;
+        const iframeSelect = ctx.elements.find((e) => e.name === 'iframe_priority');
+        return toolCall('si3', 'select_option', { agentId: iframeSelect.id, value: 'high' });
+      }
+      if (toolMsgs.length === 3) {
+        const ctx = state.shadowIframes.context;
+        const iframeSaveBtn = ctx.elements.find((e) => e.text === 'Save Inside Iframe');
+        return toolCall('si4', 'click_element', { agentId: iframeSaveBtn.id });
+      }
+      if (toolMsgs.length === 4) {
+        const ctx = state.shadowIframes.context;
+        const nestedBtn = ctx.elements.find((e) => e.text === 'Nested Shadow Confirm');
+        return toolCall('si5', 'click_element', { agentId: nestedBtn.id });
+      }
+      if (toolMsgs.length === 5) {
+        const ctx = state.shadowIframes.context;
+        const outerShadowBtn = ctx.elements.find((e) => e.text === 'Shadow Toggle');
+        return toolCall('si6', 'click_element', { agentId: outerShadowBtn.id });
+      }
+      if (toolMsgs.length === 6) {
+        return toolCall('si7', 'extract_data', { selector: '.iframe-card', limit: 10 });
+      }
+      state.shadowIframes.extract = JSON.parse(toolMsgs[6].content);
+      return finalMsg(
+        'SHADOW_IFRAMES_SUCCESS: indexed and interacted with outer Shadow DOM, same-origin iframe controls, and nested Shadow DOM inside iframe while skipping sandboxed frame.',
+      );
+    }
+
     return finalMsg('OK');
   }
 
@@ -643,6 +794,10 @@ function startFixtureServer() {
         if (userPrompt.includes('[OVERLAY_UX]') && state.overlayHolds[toolMsgs.length]) {
           state.overlayArrived[toolMsgs.length]?.();
           await state.overlayHolds[toolMsgs.length];
+        }
+        if (userPrompt.includes('[SHADOW_IFRAMES]') && state.issue5Holds[toolMsgs.length]) {
+          state.issue5Arrived[toolMsgs.length]?.();
+          await state.issue5Holds[toolMsgs.length];
         }
         if (state.slowToolDelayMs > 0) {
           await new Promise((r) => setTimeout(r, state.slowToolDelayMs));
@@ -687,6 +842,18 @@ function startFixtureServer() {
     if (req.url === '/overlay-fixture') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(OVERLAY_HTML);
+      return;
+    }
+
+    if (req.url === '/shadow-iframe-fixture') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(SHADOW_IFRAME_HTML);
+      return;
+    }
+
+    if (req.url === '/shadow-iframe-child') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(SHADOW_IFRAME_CHILD_HTML);
       return;
     }
 
@@ -1824,7 +1991,176 @@ try {
     assert.equal(postRun.noteValue, 'Verified overlay UX', 'type_text must populate input value');
   });
 
-  // TEST 11: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
+  // TEST 11: Shadow DOM, Same-Origin Iframe, Nested Shadow DOM & Sandboxed Iframe (Issue #5)
+  await test('Live Chrome: Issue #5 open Shadow DOM, same-origin iframe + nested Shadow DOM, sandboxed skip & overlay alignment', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/shadow-iframe-fixture' }, pageSession);
+    await waitFor(
+      () =>
+        cdp.eval(
+          pageSession,
+          `(() => {
+            if (document.readyState !== 'complete') return false;
+            const frame = document.getElementById('embedded-app');
+            if (!frame || !frame.contentDocument || frame.contentDocument.readyState !== 'complete') return false;
+            const nestedHost = frame.contentDocument.getElementById('nested-shadow-host');
+            return Boolean(nestedHost && nestedHost.shadowRoot && nestedHost.shadowRoot.getElementById('nested-shadow-btn'));
+          })()`,
+        ),
+      { timeoutMs: 12000, label: '/shadow-iframe-fixture + child iframe + nested shadow load' },
+    );
+
+    const captureIssue5Frame = async (filename) => {
+      if (!CAPTURE_ISSUE5_DIR) return;
+      fs.mkdirSync(CAPTURE_ISSUE5_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, pageSession);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE5_DIR, filename), Buffer.from(data, 'base64'));
+    };
+
+    // Observe overlay highlight coordinates whenever #highlight updates so we can verify iframe offset alignment
+    await cdp.eval(
+      pageSession,
+      `(() => {
+        window.__bpIssue5Obs = { highlights: [] };
+        let attached = false;
+        const record = (sr) => {
+          const hl = sr.getElementById('highlight');
+          const tag = sr.getElementById('highlight-tag');
+          if (hl && hl.style.display === 'block') {
+            window.__bpIssue5Obs.highlights.push({
+              label: tag?.textContent || '',
+              left: parseFloat(hl.style.left),
+              top: parseFloat(hl.style.top),
+              width: parseFloat(hl.style.width),
+              height: parseFloat(hl.style.height),
+            });
+          }
+        };
+        const tryAttach = () => {
+          const host = document.getElementById('browserpilot-overlay-host');
+          if (!host || !host.shadowRoot || attached) return;
+          attached = true;
+          record(host.shadowRoot);
+          const obs = new MutationObserver(() => record(host.shadowRoot));
+          obs.observe(host.shadowRoot, { subtree: true, childList: true, attributes: true, characterData: true });
+        };
+        const docObs = new MutationObserver(tryAttach);
+        docObs.observe(document.documentElement, { childList: true, subtree: true });
+        tryAttach();
+      })()`,
+    );
+
+    const releaseFns = {};
+    const arrivedPromises = {};
+    if (CAPTURE_ISSUE5_DIR) {
+      for (const turn of [1, 2, 4, 5, 6, 7]) {
+        arrivedPromises[turn] = new Promise((resolve) => {
+          fixture.state.issue5Arrived[turn] = resolve;
+        });
+        fixture.state.issue5Holds[turn] = new Promise((resolve) => {
+          releaseFns[turn] = resolve;
+        });
+      }
+    }
+
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[SHADOW_IFRAMES] Type in iframe, select priority, save, click nested shadow button, toggle outer shadow widget, and extract iframe cards';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    try {
+      if (CAPTURE_ISSUE5_DIR) {
+        const frameMap = [
+          [1, 'frame-01-scan.png'],
+          [2, 'frame-02-iframe-type.png'],
+          [4, 'frame-03-iframe-click.png'],
+          [5, 'frame-04-nested-shadow.png'],
+          [6, 'frame-05-outer-shadow.png'],
+          [7, 'frame-06-iframe-extract.png'],
+        ];
+        for (const [turn, fname] of frameMap) {
+          await arrivedPromises[turn];
+          await new Promise((r) => setTimeout(r, 90));
+          await captureIssue5Frame(fname);
+          releaseFns[turn]?.();
+        }
+      }
+    } finally {
+      for (const turn of Object.keys(releaseFns)) releaseFns[turn]?.();
+      fixture.state.issue5Holds = {};
+      fixture.state.issue5Arrived = {};
+    }
+
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('SHADOW_IFRAMES_SUCCESS')`),
+      { timeoutMs: 15000, label: 'SHADOW_IFRAMES_SUCCESS in chat log' },
+    );
+
+    // Verify indexed elements across outer Shadow DOM, same-origin iframe, and nested Shadow DOM inside iframe
+    const ctx = fixture.state.shadowIframes.context;
+    assert.ok(ctx?.ok, 'get_page_context on /shadow-iframe-fixture must succeed');
+    assert.ok(ctx.elements.some((e) => e.text === 'Shadow Toggle'), 'Outer Shadow DOM button must be indexed');
+    assert.ok(ctx.elements.some((e) => e.name === 'iframe_note'), 'Same-origin iframe <input> must be indexed');
+    assert.ok(ctx.elements.some((e) => e.name === 'iframe_priority'), 'Same-origin iframe <select> must be indexed');
+    const iframeSaveEl = ctx.elements.find((e) => e.text === 'Save Inside Iframe');
+    assert.ok(iframeSaveEl, 'Same-origin iframe <button> must be indexed');
+    assert.ok(
+      ctx.elements.some((e) => e.text === 'Nested Shadow Confirm'),
+      'Nested Shadow DOM button inside same-origin iframe must be indexed',
+    );
+
+    // Verify live DOM mutations occurred inside outer Shadow DOM, same-origin iframe, and nested Shadow DOM
+    const liveState = await cdp.eval(
+      pageSession,
+      `(() => {
+        const frame = document.getElementById('embedded-app');
+        const fRect = frame.getBoundingClientRect();
+        const fDoc = frame.contentDocument;
+        const saveBtn = fDoc.getElementById('iframe-save-btn');
+        const bRect = saveBtn.getBoundingClientRect();
+        const nestedBtn = fDoc.getElementById('nested-shadow-host').shadowRoot.getElementById('nested-shadow-btn');
+        const outerStatus = document.getElementById('outer-shadow-host').shadowRoot.getElementById('outer-shadow-status');
+        return {
+          iframeStatus: fDoc.getElementById('iframe-status').textContent,
+          iframeInputVal: fDoc.getElementById('iframe-note-input').value,
+          iframeSelectVal: fDoc.getElementById('iframe-priority').value,
+          nestedBtnText: nestedBtn.textContent,
+          outerStatusText: outerStatus.textContent,
+          expectedSaveLeft: fRect.left + frame.clientLeft + bRect.left - 3,
+          expectedSaveTop: fRect.top + frame.clientTop + bRect.top - 3,
+          highlights: window.__bpIssue5Obs?.highlights || [],
+          hasOverlay: !!document.getElementById('browserpilot-overlay-host'),
+        };
+      })()`,
+    );
+
+    assert.equal(liveState.iframeInputVal, 'Iframe note verified', 'type_text must update <input> inside same-origin iframe');
+    assert.equal(liveState.iframeSelectVal, 'high', 'select_option must update <select> inside same-origin iframe');
+    assert.equal(liveState.iframeStatus, 'Saved:Iframe note verified:high', 'click_element must click <button> inside same-origin iframe');
+    assert.equal(liveState.nestedBtnText, 'Nested Shadow Confirmed', 'click_element must click nested Shadow DOM button inside same-origin iframe');
+    assert.equal(liveState.outerStatusText, 'Shadow toggled', 'click_element must click outer Shadow DOM button');
+    assert.equal(liveState.hasOverlay, false, 'Operating overlay must clean up after run end');
+
+    // Verify overlay highlight box aligned accurately with the button inside the same-origin iframe
+    const saveHighlight = liveState.highlights.find((h) => h.label === 'Click ' + iframeSaveEl.id);
+    assert.ok(saveHighlight, `Expected highlight record for ${iframeSaveEl.id}, got ${JSON.stringify(liveState.highlights)}`);
+    assert.ok(
+      Math.abs(saveHighlight.left - liveState.expectedSaveLeft) <= 8 &&
+        Math.abs(saveHighlight.top - liveState.expectedSaveTop) <= 8,
+      `Overlay highlight misaligned for iframe button: got (${saveHighlight.left}, ${saveHighlight.top}), expected ~(${liveState.expectedSaveLeft}, ${liveState.expectedSaveTop})`,
+    );
+
+    // Verify extract_data extracted items inside the same-origin iframe
+    const ext = fixture.state.shadowIframes.extract;
+    assert.equal(ext?.ok, true, 'extract_data inside same-origin iframe must succeed');
+    assert.equal(ext.count, 2, `Expected 2 .iframe-card items, got ${ext.count}`);
+    assert.ok(ext.items.some((i) => i.text.includes('Iframe Metric A: 100%')));
+  });
+
+  // TEST 12: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
   await test('Live Chrome: closing panel mid-run clears overlays on ALL pinned tabs via BROWSERPILOT_PIN_TABS', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(
