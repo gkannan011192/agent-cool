@@ -40,6 +40,45 @@ function isNormalWebUrl(url) {
   return /^https?:\/\//i.test(url);
 }
 
+function isLocalhostHostname(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost');
+}
+
+function checkDiagnosticsAllowed(tabUrl, diagnosticsConfig) {
+  if (!diagnosticsConfig || diagnosticsConfig.enabled !== true) {
+    return {
+      allowed: false,
+      error: 'Developer Diagnostics is disabled. Enable it in BrowserPilot Settings.',
+    };
+  }
+  if (!isNormalWebUrl(tabUrl)) {
+    return {
+      allowed: false,
+      error: 'Developer Diagnostics is only available on http:// and https:// pages.',
+    };
+  }
+  let parsed;
+  try {
+    parsed = new URL(tabUrl);
+  } catch {
+    return {
+      allowed: false,
+      error: 'Unable to parse target tab URL for Developer Diagnostics.',
+    };
+  }
+  if (diagnosticsConfig.localhostOnly !== false && !isLocalhostHostname(parsed.hostname)) {
+    return {
+      allowed: false,
+      error:
+        'Developer Diagnostics is restricted to localhost origins (localhost, 127.0.0.1, [::1]). Current host "' +
+        parsed.hostname +
+        '" is not allowed.',
+    };
+  }
+  return { allowed: true, error: null };
+}
+
 function truncateText(value, maxLen) {
   const str = String(value || '');
   return str.length > maxLen ? str.slice(0, maxLen) : str;
@@ -65,7 +104,15 @@ function normalizeRunContext(runContext, fallbackTabId) {
     }
   }
 
-  return { rootTabId, targetTabId, ownedTabIds, allowedTabIds };
+  const rawDiag = ctx.diagnostics && typeof ctx.diagnostics === 'object' ? ctx.diagnostics : null;
+  const diagnostics = rawDiag
+    ? {
+        enabled: rawDiag.enabled === true,
+        localhostOnly: rawDiag.localhostOnly !== false,
+      }
+    : { enabled: false, localhostOnly: true };
+
+  return { rootTabId, targetTabId, ownedTabIds, allowedTabIds, diagnostics };
 }
 
 function isTabClosedError(err) {
@@ -786,11 +833,19 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (active) {
           await ensureContentScript(tab.id, tabUrl);
         }
-        await ext.tabs.sendMessage(tab.id, {
+        const uiMsg = {
           type: 'BROWSERPILOT_OPERATING_UI',
           active,
           actionText: message.actionText || '',
-        });
+        };
+        if (active && message.diagnostics && typeof message.diagnostics === 'object') {
+          const diagCheck = checkDiagnosticsAllowed(tabUrl, message.diagnostics);
+          uiMsg.diagnosticsEnabled = diagCheck.allowed;
+          if (message.resetDiagnostics === true) {
+            uiMsg.resetDiagnostics = true;
+          }
+        }
+        await ext.tabs.sendMessage(tab.id, uiMsg);
         sendResponse({ ok: true });
       } catch (err) {
         sendResponse({
@@ -871,6 +926,15 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ...(loadOutcome.timedOut ? { loadTimedOut: true } : {}),
           });
           return;
+        }
+
+        if (toolName === 'get_page_diagnostics') {
+          const runCtx = normalizeRunContext(message.runContext, message.tabId);
+          const diagCheck = checkDiagnosticsAllowed(tabUrl, runCtx.diagnostics);
+          if (!diagCheck.allowed) {
+            sendResponse({ ok: false, error: diagCheck.error });
+            return;
+          }
         }
 
         await ensureContentScript(tab.id, tabUrl);

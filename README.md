@@ -19,6 +19,7 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or exte
 - **Model-Agnostic Runtime:** Works with Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, LM Studio, or any custom OpenAI-compatible chat completions endpoint.
 - **DOM Context Indexing & Smart Pruning:** Captures the page URL, title, scroll position, visible text preview (up to 4,500 chars), and up to 120 visible interactive elements tagged with `data-browserpilot-id` (`e1`–`e120`), while redacting password field values. During multi-step runs, older `get_page_context` tool responses are automatically pruned to compact summaries (preserving URL, title, element count, and any `humanVerificationRequired` flag) while keeping the 2 most recent snapshots verbatim across Gemini, Anthropic, and OpenAI-compatible adapters.
 - **Live Token Usage Meter:** Accumulates prompt, completion, and total token counts per run across Gemini (`usageMetadata`), Anthropic (`usage`), and OpenAI-compatible (`usage`) responses and displays a compact live badge in the side panel tab bar (hiding cleanly when a provider omits usage metadata and resetting on new runs or Clear).
+- **Opt-In Developer Diagnostics (DevTools-Lite):** Disabled by default and scoped to localhost (`localhost`, `127.0.0.1`, `[::1]`) by default when enabled in Settings. Captures `window` runtime errors, resource load errors, unhandled promise rejections (bounded 25-entry ring buffer), and failed HTTP (`>= 400`) resource timings via `get_page_diagnostics` while redacting sensitive URL query parameters and auth tokens.
 - **In-Page Operating Overlay:** Displays a blue viewport border, virtual cursor, element highlights, and a bottom HUD with an immediate **Stop** button to abort execution at any time (and cleans up automatically across all pinned tabs if the run ends or the side panel closes).
 - **Human-in-the-Loop CAPTCHA Handling:** Automatically detects visible CAPTCHA/human-verification gates (or attempts to interact with CAPTCHA controls), pauses the agent without trying to solve or bypass them, and lets you complete the check manually before clicking **Resume**.
 - **Step-Limit Pause & Continue:** Pauses automatically every 25 steps with a banner offering **Continue (+25 steps)** (seamlessly extending the step budget without losing conversation or tool context) or **Stop** (ending cleanly with a stop notice).
@@ -82,7 +83,8 @@ node scripts/build.mjs chrome firefox
 
 1. Click **Settings** in the BrowserPilot header.
 2. Choose a **Provider**, customize the **Model ID** (and **Endpoint URL** if using a local/custom provider), and paste your **API Key** if required.
-3. Click **Save Settings**.
+3. *(Optional)* Enable **Developer Diagnostics** to let the agent inspect runtime errors and failed network resources via `get_page_diagnostics` (restricted to `localhost`, `127.0.0.1`, and `[::1]` by default unless you uncheck **Localhost only**).
+4. Click **Save Settings**.
 
 ### Using Local Models (Ollama / LM Studio)
 
@@ -127,6 +129,7 @@ BrowserPilot pauses and asks for your explicit confirmation in the side panel (`
 | `open_tab` | `url`, `focus` *(optional, default `false`)* | Opens a validated `http://`/`https://` URL in a new tab in the root window (max 8 agent-owned tabs per run), waits for load, and sets it as the target tab. Applies cross-origin HITL confirmation. |
 | `switch_tab` | `tabId`, `focus` *(optional, default `false`)* | Switches the agent's target tab to another normal web tab in the same window and moves the operating overlay. Requires HITL approval before switching to any non-allowed user tab. |
 | `close_tab` | `tabId` | Closes an agent-owned tab opened during the current run (root and user tabs are rejected). If the closed tab was the target, resets the target to the root tab. |
+| `get_page_diagnostics` | `clear` *(optional, default `false`)* | *(Opt-in via Settings → Developer Diagnostics)* Returns captured runtime errors, unhandled promise rejections, resource load errors (max 25 entries), and failed HTTP (`>= 400`) resource timings with sensitive tokens/query params redacted. Restricted to localhost origins by default. |
 
 ---
 

@@ -95,6 +95,280 @@
   let abortGeneration = 0;
   const abortListeners = new Set();
 
+  const MAX_DIAGNOSTIC_ENTRIES = 25;
+  const MAX_FAILED_RESOURCES = 25;
+  const MAX_DIAGNOSTIC_URL_LEN = 400;
+  const SENSITIVE_KEY_PART_RE =
+    /(?:^|[_-])(?:token|key|api_key|apikey|secret|password|passwd|pwd|auth|authorization|jwt|session|cookie)(?:$|[_-])/i;
+  const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+  const JWT_VALUE_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+  const INLINE_SECRET_KV_RE =
+    /\b((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization|auth|jwt|session(?:[_-]?id)?|cookie)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,&;]+)/gi;
+  const INLINE_URL_RE = /https?:\/\/[^\s"'<>]+/gi;
+
+  let diagnosticsCaptureActive = false;
+  let diagnosticsBuffer = [];
+  let diagnosticsDroppedCount = 0;
+  let diagnosticsResourceCursor = 0;
+
+  function isSensitiveParamName(name) {
+    const raw = String(name || '').trim();
+    if (!raw) return false;
+    if (SENSITIVE_KEY_PART_RE.test(raw)) return true;
+    const lower = raw.toLowerCase();
+    return (
+      lower === 'apikey' ||
+      lower === 'accesstoken' ||
+      lower === 'refreshtoken' ||
+      lower === 'idtoken' ||
+      lower === 'sessionid' ||
+      lower === 'clientsecret' ||
+      lower.endsWith('token') ||
+      lower.endsWith('secret') ||
+      lower.endsWith('password') ||
+      lower.endsWith('apikey')
+    );
+  }
+
+  function redactQueryFragment(fragment) {
+    if (!fragment) return fragment;
+    return fragment.replace(/([?&#]|^)([^=&#]+)=([^&#]*)/g, (match, sep, key) => {
+      let decodedKey = key;
+      try {
+        decodedKey = decodeURIComponent(key);
+      } catch {
+        // Use raw key if malformed percent-encoding
+      }
+      if (isSensitiveParamName(decodedKey)) {
+        return sep + key + '=[REDACTED]';
+      }
+      return match;
+    });
+  }
+
+  function sanitizeDiagnosticsUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return '';
+
+    let sanitized = trimmed;
+    if (typeof URL === 'function') {
+      try {
+        const base = window.location?.href || 'http://localhost/';
+        const parsed = new URL(trimmed, base);
+        if (parsed.username || parsed.password) {
+          parsed.username = '';
+          parsed.password = '';
+        }
+        const pairs = [];
+        for (const [k, v] of parsed.searchParams.entries()) {
+          if (isSensitiveParamName(k)) {
+            pairs.push(encodeURIComponent(k) + '=[REDACTED]');
+          } else {
+            pairs.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+          }
+        }
+        const query = pairs.length ? '?' + pairs.join('&') : '';
+        const hash = parsed.hash ? redactQueryFragment(parsed.hash) : '';
+        sanitized = parsed.origin + parsed.pathname + query + hash;
+      } catch {
+        sanitized = redactQueryFragment(trimmed.replace(/(\/\/)[^/@\s]+@/g, '$1'));
+      }
+    } else {
+      sanitized = redactQueryFragment(trimmed.replace(/(\/\/)[^/@\s]+@/g, '$1'));
+    }
+
+    return sanitized.length > MAX_DIAGNOSTIC_URL_LEN
+      ? sanitized.slice(0, MAX_DIAGNOSTIC_URL_LEN) + '...'
+      : sanitized;
+  }
+
+  function sanitizeDiagnosticsText(rawText, maxLen = 300) {
+    if (rawText === undefined || rawText === null) return '';
+    let text = String(rawText).replace(/\s+/g, ' ').trim();
+    if (!text) return '';
+    text = text.replace(INLINE_URL_RE, (u) => sanitizeDiagnosticsUrl(u));
+    text = text.replace(BEARER_OR_BASIC_RE, '$1 [REDACTED]');
+    text = text.replace(JWT_VALUE_RE, '[REDACTED_JWT]');
+    text = text.replace(INLINE_SECRET_KV_RE, '$1[REDACTED]');
+    return text.length > maxLen ? text.slice(0, maxLen) + '...' : text;
+  }
+
+  function pushDiagnosticEntry(entry) {
+    if (diagnosticsBuffer.length >= MAX_DIAGNOSTIC_ENTRIES) {
+      diagnosticsBuffer.shift();
+      diagnosticsDroppedCount += 1;
+    }
+    diagnosticsBuffer.push(entry);
+  }
+
+  function onDiagnosticsError(event) {
+    if (!diagnosticsCaptureActive || !event) return;
+    try {
+      const target = event.target;
+      if (target && target !== window && target.nodeType === 1) {
+        if (isIgnoredNode(target)) return;
+        const tag = (target.tagName || 'resource').toLowerCase();
+        const rawUrl =
+          target.currentSrc ||
+          (typeof target.getAttribute === 'function'
+            ? target.getAttribute('src') || target.getAttribute('href')
+            : '') ||
+          target.src ||
+          target.href ||
+          '';
+        pushDiagnosticEntry({
+          kind: 'resource_error',
+          tag,
+          url: sanitizeDiagnosticsUrl(rawUrl),
+          message: 'Failed to load <' + tag + '> resource',
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      const rawMsg = event.message || event.error?.message || 'Uncaught runtime error';
+      pushDiagnosticEntry({
+        kind: 'runtime_error',
+        message: sanitizeDiagnosticsText(rawMsg, 300),
+        source: sanitizeDiagnosticsUrl(event.filename || ''),
+        line: typeof event.lineno === 'number' && event.lineno > 0 ? event.lineno : null,
+        column: typeof event.colno === 'number' && event.colno > 0 ? event.colno : null,
+        timestamp: Date.now(),
+      });
+    } catch {
+      // Never break host page error handling
+    }
+  }
+
+  function onDiagnosticsUnhandledRejection(event) {
+    if (!diagnosticsCaptureActive || !event) return;
+    try {
+      const reason = event.reason;
+      let reasonText = '';
+      if (reason && typeof reason === 'object' && typeof reason.message === 'string') {
+        reasonText = (reason.name ? reason.name + ': ' : '') + reason.message;
+      } else if (typeof reason === 'string') {
+        reasonText = reason;
+      } else if (reason !== undefined && reason !== null) {
+        reasonText = String(reason);
+      }
+      pushDiagnosticEntry({
+        kind: 'unhandled_rejection',
+        message: sanitizeDiagnosticsText(reasonText || 'Unhandled promise rejection', 300),
+        timestamp: Date.now(),
+      });
+    } catch {
+      // Never break host page rejection handling
+    }
+  }
+
+  function resetDiagnosticsBuffer() {
+    diagnosticsBuffer = [];
+    diagnosticsDroppedCount = 0;
+    diagnosticsResourceCursor = 0;
+  }
+
+  function setDiagnosticsCapture(enabled, reset = false) {
+    const nextEnabled = Boolean(enabled);
+    if (reset) {
+      resetDiagnosticsBuffer();
+    }
+    if (nextEnabled === diagnosticsCaptureActive) return;
+
+    if (nextEnabled) {
+      diagnosticsCaptureActive = true;
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('error', onDiagnosticsError, true);
+        window.addEventListener('unhandledrejection', onDiagnosticsUnhandledRejection);
+      }
+    } else {
+      diagnosticsCaptureActive = false;
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('error', onDiagnosticsError, true);
+        window.removeEventListener('unhandledrejection', onDiagnosticsUnhandledRejection);
+      }
+    }
+  }
+
+  function collectFailedResources() {
+    if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') {
+      return { supported: false, statusSupported: false, entries: [], totalEntries: 0 };
+    }
+    let allEntries;
+    try {
+      allEntries = performance.getEntriesByType('resource');
+    } catch {
+      return { supported: false, statusSupported: false, entries: [], totalEntries: 0 };
+    }
+    if (!Array.isArray(allEntries)) {
+      return { supported: false, statusSupported: false, entries: [], totalEntries: 0 };
+    }
+
+    if (diagnosticsResourceCursor > allEntries.length) {
+      diagnosticsResourceCursor = 0;
+    }
+
+    let statusSupported = false;
+    const failed = [];
+    for (let i = diagnosticsResourceCursor; i < allEntries.length; i++) {
+      const entry = allEntries[i];
+      if (!entry || typeof entry !== 'object') continue;
+      if (typeof entry.responseStatus === 'number') {
+        statusSupported = true;
+        if (entry.responseStatus >= 400) {
+          failed.push({
+            url: sanitizeDiagnosticsUrl(entry.name || ''),
+            initiatorType: String(entry.initiatorType || ''),
+            status: entry.responseStatus,
+            durationMs:
+              typeof entry.duration === 'number' && Number.isFinite(entry.duration)
+                ? Math.round(entry.duration)
+                : null,
+          });
+        }
+      }
+    }
+
+    const bounded =
+      failed.length > MAX_FAILED_RESOURCES ? failed.slice(-MAX_FAILED_RESOURCES) : failed;
+    return {
+      supported: true,
+      statusSupported,
+      entries: bounded,
+      totalEntries: allEntries.length,
+    };
+  }
+
+  function capturePageDiagnostics(clear = false) {
+    if (!diagnosticsCaptureActive) {
+      setDiagnosticsCapture(true, false);
+    }
+
+    const runtimeErrors = diagnosticsBuffer.slice();
+    const droppedErrors = diagnosticsDroppedCount;
+    const resources = collectFailedResources();
+
+    if (clear) {
+      diagnosticsBuffer = [];
+      diagnosticsDroppedCount = 0;
+      diagnosticsResourceCursor = resources.totalEntries;
+    }
+
+    return {
+      ok: true,
+      url: sanitizeDiagnosticsUrl(window.location?.href || ''),
+      captureActive: diagnosticsCaptureActive,
+      cleared: Boolean(clear),
+      errorCount: runtimeErrors.length,
+      droppedErrorCount: droppedErrors,
+      errors: runtimeErrors,
+      failedResourceCount: resources.entries.length,
+      failedResources: resources.entries,
+      resourceStatusSupported: resources.statusSupported,
+    };
+  }
+
   function triggerAbort() {
     abortGeneration += 1;
     for (const cb of Array.from(abortListeners)) {
@@ -515,6 +789,7 @@
     if (!active) {
       operatingActive = false;
       triggerAbort();
+      setDiagnosticsCapture(false, true);
       if (highlightTimer) {
         clearTimeout(highlightTimer);
         highlightTimer = null;
@@ -1400,6 +1675,9 @@
         return { ok: true, waitedMs: ms };
       }
 
+      case 'get_page_diagnostics':
+        return capturePageDiagnostics(Boolean(args.clear));
+
       default:
         return { ok: false, error: 'Unsupported tool: ' + toolName };
     }
@@ -1411,7 +1689,11 @@
       return;
     }
     if (msg?.type === 'BROWSERPILOT_OPERATING_UI') {
-      setOperatingOverlay(Boolean(msg.active), msg.actionText || '');
+      const active = Boolean(msg.active);
+      setOperatingOverlay(active, msg.actionText || '');
+      if (active && typeof msg.diagnosticsEnabled === 'boolean') {
+        setDiagnosticsCapture(msg.diagnosticsEnabled, Boolean(msg.resetDiagnostics));
+      }
       sendResponse({ ok: true });
       return;
     }

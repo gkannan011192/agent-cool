@@ -73,6 +73,17 @@
             spellcheck="false"
           />
         </label>
+        <div class="settings-section">
+          <div class="settings-section-title">Developer Diagnostics</div>
+          <label class="toggle-field">
+            <input id="diagnostics-enabled-input" type="checkbox" />
+            <span>Capture runtime &amp; network errors (opt-in)</span>
+          </label>
+          <label id="diagnostics-localhost-field" class="toggle-field toggle-sub disabled">
+            <input id="diagnostics-localhost-input" type="checkbox" checked disabled />
+            <span>Localhost only (localhost, 127.0.0.1, [::1])</span>
+          </label>
+        </div>
         <p id="settings-notice" class="settings-notice hidden" role="alert"></p>
         <button id="save-settings" class="btn-primary" type="button">Save Settings</button>
       </section>
