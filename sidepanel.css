@@ -144,6 +144,13 @@ body {
 .toggle-field.disabled input[type="checkbox"] {
   cursor: not-allowed;
 }
+.daily-token-summary {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  word-break: break-word;
+}
 
 .settings-notice {
   margin: 0;

@@ -19,9 +19,264 @@ const MAX_TAB_TITLE_LEN = 120;
 const MAX_TAB_URL_LEN = 300;
 const MAX_AGENT_OWNED_TABS = 8;
 
+const DAILY_TOKEN_USAGE_KEY = 'browserpilotDailyTokenUsage';
+const DAILY_TOKEN_USAGE_VERSION = 1;
+const DAILY_TOKEN_USAGE_RETENTION_DAYS = 30;
+const LOCAL_RUNNER_PROVIDERS = new Set(['ollama', 'lmstudio']);
+
 let lastFocusedNormalWindowId = null;
 let companionOpenPromise = null;
 const mainWorldDiagTabs = new Set();
+let dailyUsageQueue = Promise.resolve();
+
+function getLocalDateKey(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) {
+    const now = new Date();
+    return (
+      now.getFullYear() +
+      '-' +
+      String(now.getMonth() + 1).padStart(2, '0') +
+      '-' +
+      String(now.getDate()).padStart(2, '0')
+    );
+  }
+  return (
+    d.getFullYear() +
+    '-' +
+    String(d.getMonth() + 1).padStart(2, '0') +
+    '-' +
+    String(d.getDate()).padStart(2, '0')
+  );
+}
+
+function parseLocalDateKey(dateKey) {
+  if (typeof dateKey !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const d = new Date(year, month - 1, day);
+  if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+    return null;
+  }
+  return d;
+}
+
+function createEmptyUsageBucket() {
+  return {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    requestsWithUsage: 0,
+  };
+}
+
+function toSafeTokenInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0;
+}
+
+function addUsageToBucket(bucket, usage) {
+  if (!bucket || !usage) return bucket;
+  const prompt = toSafeTokenInt(usage.promptTokens);
+  const completion = toSafeTokenInt(usage.completionTokens);
+  const total =
+    usage.totalTokens != null ? toSafeTokenInt(usage.totalTokens) : prompt + completion;
+  bucket.promptTokens += prompt;
+  bucket.completionTokens += completion;
+  bucket.totalTokens += total;
+  bucket.requestsWithUsage += 1;
+  return bucket;
+}
+
+function normalizeUsageBucket(raw) {
+  const bucket = createEmptyUsageBucket();
+  if (!raw || typeof raw !== 'object') return bucket;
+  bucket.promptTokens = toSafeTokenInt(raw.promptTokens);
+  bucket.completionTokens = toSafeTokenInt(raw.completionTokens);
+  bucket.totalTokens = toSafeTokenInt(raw.totalTokens);
+  bucket.requestsWithUsage = toSafeTokenInt(raw.requestsWithUsage);
+  return bucket;
+}
+
+function normalizeDayEntry(rawDay) {
+  const day = {
+    total: normalizeUsageBucket(rawDay?.total),
+    byProvider: {},
+  };
+  if (rawDay?.byProvider && typeof rawDay.byProvider === 'object') {
+    for (const [providerKey, rawProv] of Object.entries(rawDay.byProvider)) {
+      if (!providerKey || !rawProv || typeof rawProv !== 'object') continue;
+      const provBucket = {
+        ...normalizeUsageBucket(rawProv),
+        isLocal: LOCAL_RUNNER_PROVIDERS.has(providerKey),
+        byModel: {},
+      };
+      if (rawProv.byModel && typeof rawProv.byModel === 'object') {
+        for (const [modelKey, rawModel] of Object.entries(rawProv.byModel)) {
+          if (!modelKey || !rawModel || typeof rawModel !== 'object') continue;
+          provBucket.byModel[modelKey] = normalizeUsageBucket(rawModel);
+        }
+      }
+      day.byProvider[providerKey] = provBucket;
+    }
+  }
+  return day;
+}
+
+function normalizeDailyUsageStore(raw) {
+  const store = {
+    version: DAILY_TOKEN_USAGE_VERSION,
+    days: {},
+  };
+  if (raw && typeof raw === 'object' && raw.days && typeof raw.days === 'object') {
+    for (const [dateKey, rawDay] of Object.entries(raw.days)) {
+      if (!parseLocalDateKey(dateKey) || !rawDay || typeof rawDay !== 'object') continue;
+      store.days[dateKey] = normalizeDayEntry(rawDay);
+    }
+  }
+  return store;
+}
+
+function pruneDailyUsageStore(store, referenceDate = new Date()) {
+  const ref = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+  const refMidnight = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate());
+  const nextDays = {};
+  let prunedCount = 0;
+
+  if (store && store.days && typeof store.days === 'object') {
+    for (const [dateKey, entry] of Object.entries(store.days)) {
+      const parsed = parseLocalDateKey(dateKey);
+      if (!parsed) {
+        prunedCount += 1;
+        continue;
+      }
+      const diffDays = Math.round((refMidnight.getTime() - parsed.getTime()) / 86400000);
+      if (diffDays > DAILY_TOKEN_USAGE_RETENTION_DAYS) {
+        prunedCount += 1;
+        continue;
+      }
+      nextDays[dateKey] = entry;
+    }
+  }
+
+  return {
+    store: {
+      version: DAILY_TOKEN_USAGE_VERSION,
+      days: nextDays,
+    },
+    prunedCount,
+  };
+}
+
+function enqueueDailyUsageTask(task) {
+  const next = dailyUsageQueue.then(task, task);
+  dailyUsageQueue = next.catch(() => {});
+  return next;
+}
+
+async function readDailyUsageStore() {
+  if (!ext.storage?.local?.get) {
+    return normalizeDailyUsageStore(null);
+  }
+  const res = await ext.storage.local.get([DAILY_TOKEN_USAGE_KEY]);
+  return normalizeDailyUsageStore(res?.[DAILY_TOKEN_USAGE_KEY]);
+}
+
+async function writeDailyUsageStore(store) {
+  if (!ext.storage?.local?.set) return;
+  await ext.storage.local.set({ [DAILY_TOKEN_USAGE_KEY]: store });
+}
+
+function recordDailyTokenUsage({ provider, model, usage, dateKey, now } = {}) {
+  return enqueueDailyUsageTask(async () => {
+    if (!usage || typeof usage !== 'object') {
+      return { ok: false, error: 'Missing token usage payload.' };
+    }
+    const prompt = toSafeTokenInt(usage.promptTokens);
+    const completion = toSafeTokenInt(usage.completionTokens);
+    const total =
+      usage.totalTokens != null ? toSafeTokenInt(usage.totalTokens) : prompt + completion;
+    if (prompt === 0 && completion === 0 && total === 0 && !usage.requestsWithUsage) {
+      return { ok: false, error: 'Token usage must contain non-zero counts.' };
+    }
+
+    const refDate =
+      now instanceof Date ? now : typeof now === 'number' ? new Date(now) : new Date();
+    const resolvedDateKey =
+      typeof dateKey === 'string' && parseLocalDateKey(dateKey)
+        ? dateKey
+        : getLocalDateKey(refDate);
+
+    const rawStore = await readDailyUsageStore();
+    const { store, prunedCount } = pruneDailyUsageStore(rawStore, refDate);
+
+    if (!store.days[resolvedDateKey]) {
+      store.days[resolvedDateKey] = normalizeDayEntry(null);
+    }
+    const day = store.days[resolvedDateKey];
+
+    const providerKey = String(provider || 'unknown').trim().toLowerCase() || 'unknown';
+    const modelKey = String(model || 'default').trim() || 'default';
+
+    if (!day.byProvider[providerKey]) {
+      day.byProvider[providerKey] = {
+        ...createEmptyUsageBucket(),
+        isLocal: LOCAL_RUNNER_PROVIDERS.has(providerKey),
+        byModel: {},
+      };
+    }
+    const providerBucket = day.byProvider[providerKey];
+    providerBucket.isLocal = LOCAL_RUNNER_PROVIDERS.has(providerKey);
+
+    if (!providerBucket.byModel[modelKey]) {
+      providerBucket.byModel[modelKey] = createEmptyUsageBucket();
+    }
+
+    const normalizedUsage = {
+      promptTokens: prompt,
+      completionTokens: completion,
+      totalTokens: total,
+    };
+    addUsageToBucket(day.total, normalizedUsage);
+    addUsageToBucket(providerBucket, normalizedUsage);
+    addUsageToBucket(providerBucket.byModel[modelKey], normalizedUsage);
+
+    await writeDailyUsageStore(store);
+    return {
+      ok: true,
+      dateKey: resolvedDateKey,
+      today: day,
+      prunedCount,
+    };
+  });
+}
+
+function getDailyTokenUsage({ dateKey, now } = {}) {
+  return enqueueDailyUsageTask(async () => {
+    const refDate =
+      now instanceof Date ? now : typeof now === 'number' ? new Date(now) : new Date();
+    const resolvedDateKey =
+      typeof dateKey === 'string' && parseLocalDateKey(dateKey)
+        ? dateKey
+        : getLocalDateKey(refDate);
+
+    const rawStore = await readDailyUsageStore();
+    const { store, prunedCount } = pruneDailyUsageStore(rawStore, refDate);
+    if (prunedCount > 0) {
+      await writeDailyUsageStore(store);
+    }
+
+    return {
+      ok: true,
+      dateKey: resolvedDateKey,
+      today: store.days[resolvedDateKey] || normalizeDayEntry(null),
+      daysCount: Object.keys(store.days).length,
+      prunedCount,
+    };
+  });
+}
 
 function mainWorldInstallDiagnostics(reset) {
   const MAX = 25;
@@ -985,7 +1240,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (
     type !== 'BROWSERPILOT_GET_ACTIVE_TAB' &&
     type !== 'BROWSERPILOT_SET_OPERATING' &&
-    type !== 'BROWSERPILOT_EXEC_TOOL'
+    type !== 'BROWSERPILOT_EXEC_TOOL' &&
+    type !== 'BROWSERPILOT_RECORD_TOKEN_USAGE' &&
+    type !== 'BROWSERPILOT_GET_DAILY_TOKEN_USAGE'
   ) {
     return;
   }
@@ -993,6 +1250,43 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!isPanelSender(sender)) {
     sendResponse({ ok: false, error: 'Unauthorized message sender.' });
     return false;
+  }
+
+  if (type === 'BROWSERPILOT_RECORD_TOKEN_USAGE') {
+    (async () => {
+      try {
+        const result = await recordDailyTokenUsage({
+          provider: message.provider,
+          model: message.model,
+          usage: message.usage,
+          dateKey: message.dateKey,
+        });
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err?.message || 'Unable to record daily token usage.',
+        });
+      }
+    })();
+    return true;
+  }
+
+  if (type === 'BROWSERPILOT_GET_DAILY_TOKEN_USAGE') {
+    (async () => {
+      try {
+        const result = await getDailyTokenUsage({
+          dateKey: message.dateKey,
+        });
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err?.message || 'Unable to load daily token usage.',
+        });
+      }
+    })();
+    return true;
   }
 
   if (type === 'BROWSERPILOT_GET_ACTIVE_TAB') {
