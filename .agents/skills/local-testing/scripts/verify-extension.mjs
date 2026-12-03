@@ -2846,7 +2846,8 @@ await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning,
   assert.equal(persistedDays['2026-10-01'], undefined, 'Stale entry older than 30 days must be pruned');
   assert.equal(persistedDays['invalid-date'], undefined, 'Malformed date key must be pruned');
 
-  // (c) Date rollover & 30-day boundary pruning
+  // (c) Date rollover & 30-day boundary pruning (date-independent)
+  storageState.browserpilotDailyTokenUsage = { version: 1, days: {} };
   const prevDay = await bgApi.recordDailyTokenUsage({
     provider: 'openai',
     model: 'gpt-4.1',
