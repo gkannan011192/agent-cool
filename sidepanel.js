@@ -231,6 +231,7 @@ const els = {
   providerSummary: document.getElementById('provider-summary'),
   activeTabTitle: document.getElementById('active-tab-title'),
   tokenUsage: document.getElementById('token-usage'),
+  dailyTokenSummary: document.getElementById('daily-token-summary'),
   chatLog: document.getElementById('chat-log'),
   hitlBanner: document.getElementById('hitl-banner'),
   hitlTitle: document.getElementById('hitl-title'),
@@ -522,6 +523,7 @@ function setSettingsOpen(open) {
   els.toggleSettings.setAttribute('aria-expanded', open ? 'true' : 'false');
   if (open) {
     renderSettingsForm(config.provider);
+    void loadDailyTokenUsage();
   }
 }
 
@@ -541,6 +543,21 @@ async function loadConfig() {
 }
 
 const configReady = loadConfig();
+void loadDailyTokenUsage();
+
+if (ext.storage?.onChanged?.addListener) {
+  ext.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local' || !changes?.[DAILY_TOKEN_USAGE_KEY]) return;
+    const nextStore = changes[DAILY_TOKEN_USAGE_KEY].newValue;
+    const todayKey = getLocalDateKey();
+    const todayEntry = nextStore?.days?.[todayKey];
+    dailyUsageState = {
+      dateKey: todayKey,
+      today: todayEntry && typeof todayEntry === 'object' ? todayEntry : createEmptyDailyUsage(),
+    };
+    renderTokenUsage(lastRenderedRunUsage, dailyUsageState);
+  });
+}
 
 const RESTRICTED_URL_RE =
   /^(chrome|chrome-untrusted|chrome-search|edge|brave|opera|vivaldi|about|view-source|devtools|chrome-extension|moz-extension|safari-web-extension):/i;
@@ -1868,7 +1885,124 @@ function formatTokenUsageSummary(usageState) {
   return { text, title };
 }
 
-function renderTokenUsage(usageState) {
+const DAILY_TOKEN_USAGE_KEY = 'browserpilotDailyTokenUsage';
+const LOCAL_RUNNER_PROVIDERS = new Set(['ollama', 'lmstudio']);
+
+function getLocalDateKey(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) {
+    const now = new Date();
+    return (
+      now.getFullYear() +
+      '-' +
+      String(now.getMonth() + 1).padStart(2, '0') +
+      '-' +
+      String(now.getDate()).padStart(2, '0')
+    );
+  }
+  return (
+    d.getFullYear() +
+    '-' +
+    String(d.getMonth() + 1).padStart(2, '0') +
+    '-' +
+    String(d.getDate()).padStart(2, '0')
+  );
+}
+
+function createEmptyDailyUsage() {
+  return {
+    total: createTokenUsageState(),
+    byProvider: {},
+  };
+}
+
+let dailyUsageState = {
+  dateKey: getLocalDateKey(),
+  today: createEmptyDailyUsage(),
+};
+let lastRenderedRunUsage = null;
+
+function formatProviderBucketLabel(providerKey, bucket) {
+  const def = DEFAULTS[providerKey];
+  const baseLabel = def ? def.label : providerKey;
+  const isLocal = Boolean(bucket?.isLocal || LOCAL_RUNNER_PROVIDERS.has(providerKey));
+  return isLocal ? baseLabel + ' [local]' : baseLabel;
+}
+
+function formatDailyTokenSummary(dailyState = dailyUsageState) {
+  const dateKey = dailyState?.dateKey || getLocalDateKey();
+  const today = dailyState?.today;
+  const total = today?.total;
+  if (!total || !total.requestsWithUsage) {
+    return {
+      tooltipLine: '',
+      settingsText: 'No usage recorded today (' + dateKey + ')',
+      totalTokens: 0,
+    };
+  }
+
+  const byProvider = today.byProvider || {};
+  const providerEntries = Object.entries(byProvider).filter(
+    ([, bucket]) => bucket && bucket.requestsWithUsage > 0
+  );
+
+  const tooltipParts = providerEntries.map(([providerKey, bucket]) => {
+    const label = formatProviderBucketLabel(providerKey, bucket);
+    return label + ': ' + (bucket.totalTokens || 0).toLocaleString();
+  });
+
+  const tooltipLine =
+    'Today (' +
+    dateKey +
+    '): ' +
+    (total.totalTokens || 0).toLocaleString() +
+    ' tokens' +
+    (tooltipParts.length ? ' · ' + tooltipParts.join(' · ') : '');
+
+  const settingsParts = providerEntries.map(([providerKey, bucket]) => {
+    const label = formatProviderBucketLabel(providerKey, bucket);
+    const models = bucket.byModel ? Object.entries(bucket.byModel) : [];
+    const modelStr =
+      models.length === 1
+        ? ' (' + models[0][0] + ')'
+        : models.length > 1
+          ? ' (' +
+            models
+              .map(([m, mb]) => m + ': ' + formatTokenCount(mb.totalTokens))
+              .join(', ') +
+            ')'
+          : '';
+    return label + modelStr + ': ' + formatTokenCount(bucket.totalTokens);
+  });
+
+  const settingsText =
+    dateKey +
+    ': ' +
+    formatTokenCount(total.totalTokens) +
+    ' tok (' +
+    formatTokenCount(total.promptTokens) +
+    '↑ ' +
+    formatTokenCount(total.completionTokens) +
+    '↓)' +
+    (settingsParts.length ? ' · ' + settingsParts.join(' · ') : '');
+
+  return {
+    tooltipLine,
+    settingsText,
+    totalTokens: total.totalTokens || 0,
+  };
+}
+
+function renderDailyTokenSummary(dailyState = dailyUsageState) {
+  if (!els.dailyTokenSummary) return;
+  const { settingsText, totalTokens } = formatDailyTokenSummary(dailyState);
+  els.dailyTokenSummary.textContent = settingsText;
+  els.dailyTokenSummary.setAttribute('data-daily-total-tokens', String(totalTokens));
+}
+
+function renderTokenUsage(usageState, dailyState = dailyUsageState) {
+  lastRenderedRunUsage = usageState;
+  renderDailyTokenSummary(dailyState);
   if (!els.tokenUsage) return;
   if (!usageState || !usageState.requestsWithUsage) {
     els.tokenUsage.textContent = '';
@@ -1877,15 +2011,65 @@ function renderTokenUsage(usageState) {
     els.tokenUsage.removeAttribute('data-prompt-tokens');
     els.tokenUsage.removeAttribute('data-completion-tokens');
     els.tokenUsage.removeAttribute('data-total-tokens');
+    els.tokenUsage.removeAttribute('data-daily-total-tokens');
     return;
   }
   const { text, title } = formatTokenUsageSummary(usageState);
+  const dailySummary = formatDailyTokenSummary(dailyState);
   els.tokenUsage.textContent = text;
-  els.tokenUsage.title = title;
+  els.tokenUsage.title = dailySummary.tooltipLine ? title + '\n' + dailySummary.tooltipLine : title;
   els.tokenUsage.setAttribute('data-prompt-tokens', String(usageState.promptTokens));
   els.tokenUsage.setAttribute('data-completion-tokens', String(usageState.completionTokens));
   els.tokenUsage.setAttribute('data-total-tokens', String(usageState.totalTokens));
+  if (dailySummary.totalTokens > 0) {
+    els.tokenUsage.setAttribute('data-daily-total-tokens', String(dailySummary.totalTokens));
+  } else {
+    els.tokenUsage.removeAttribute('data-daily-total-tokens');
+  }
   els.tokenUsage.classList.remove('hidden');
+}
+
+async function loadDailyTokenUsage() {
+  try {
+    if (!ext.runtime?.sendMessage) return null;
+    const res = await ext.runtime.sendMessage({
+      type: 'BROWSERPILOT_GET_DAILY_TOKEN_USAGE',
+      dateKey: getLocalDateKey(),
+    });
+    if (res?.ok && res.today) {
+      dailyUsageState = {
+        dateKey: res.dateKey || getLocalDateKey(),
+        today: res.today,
+      };
+      renderTokenUsage(lastRenderedRunUsage, dailyUsageState);
+    }
+    return res || null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistDailyTokenUsage(provider, model, usage) {
+  try {
+    if (!ext.runtime?.sendMessage || !usage) return null;
+    const res = await ext.runtime.sendMessage({
+      type: 'BROWSERPILOT_RECORD_TOKEN_USAGE',
+      provider,
+      model,
+      usage,
+      dateKey: getLocalDateKey(),
+    });
+    if (res?.ok && res.today) {
+      dailyUsageState = {
+        dateKey: res.dateKey || getLocalDateKey(),
+        today: res.today,
+      };
+      renderTokenUsage(lastRenderedRunUsage, dailyUsageState);
+    }
+    return res || null;
+  } catch {
+    return null;
+  }
 }
 
 async function runAgent(promptText) {
@@ -1943,6 +2127,7 @@ async function runAgent(promptText) {
     if (usage) {
       accumulateTokenUsage(runState.tokenUsage, usage);
       renderTokenUsage(runState.tokenUsage);
+      void persistDailyTokenUsage(runConfig.provider, runConfig.model, usage);
     }
   }
 

@@ -289,6 +289,8 @@ await check('background.js VM smoke tests (sender guard, URL validation, multi-t
     Error,
     setTimeout,
     clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
     console: { log() {}, warn() {}, error() {} },
   };
   sandbox.globalThis = sandbox;
@@ -741,6 +743,8 @@ await check('sidepanel.js VM tests (smart DOM pruning across providers & token u
     AbortController,
     setTimeout,
     clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
     console: { log() {}, warn() {}, error() {} },
   };
   sandbox.window = sandbox;
@@ -1118,6 +1122,8 @@ await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring bu
     AbortController,
     setTimeout,
     clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
     console: { log() {}, warn() {}, error() {} },
   };
   spSandbox.window = spSandbox;
@@ -1268,6 +1274,8 @@ await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring bu
     Error,
     setTimeout,
     clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
     console: { log() {}, warn() {}, error() {} },
   };
   bgSandbox.globalThis = bgSandbox;
@@ -1614,6 +1622,8 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
     Error,
     setTimeout,
     clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
     console: { log() {}, warn() {}, error() {} },
   };
   bgSandbox.globalThis = bgSandbox;
@@ -2662,6 +2672,353 @@ await check('Issue #5 VM tests (same-origin iframe + nested Shadow DOM, cross-or
 
   // Cleanup overlay timers
   await sendContent({ type: 'BROWSERPILOT_OPERATING_UI', active: false, actionText: '' });
+});
+
+// 11. Issue #27 VM tests: daily token usage persistence, bucketing, rollover, pruning & concurrency
+await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning, concurrency & UI)', async () => {
+  const bgSource = readRepoFile('background.js');
+  const spSource = readRepoFile('sidepanel.js');
+
+  const storageState = {
+    browserpilotDailyTokenUsage: {
+      version: 1,
+      days: {
+        '2026-10-01': {
+          total: { promptTokens: 100, completionTokens: 50, totalTokens: 150, requestsWithUsage: 1 },
+          byProvider: {
+            gemini: {
+              promptTokens: 100,
+              completionTokens: 50,
+              totalTokens: 150,
+              requestsWithUsage: 1,
+              isLocal: false,
+              byModel: {
+                'gemini-4-hydrogen': { promptTokens: 100, completionTokens: 50, totalTokens: 150, requestsWithUsage: 1 },
+              },
+            },
+          },
+        },
+        'invalid-date': {
+          total: { promptTokens: 10, completionTokens: 5, totalTokens: 15, requestsWithUsage: 1 },
+          byProvider: {},
+        },
+      },
+    },
+  };
+
+  let bgMessageListener = null;
+  const bgSandbox = {
+    URL,
+    Date,
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    Set,
+    Map,
+    RegExp,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
+    console: { log() {}, warn() {}, error() {} },
+    chrome: {
+      runtime: {
+        getURL: (p) => `chrome-extension://test-ext-id/${p}`,
+        onInstalled: { addListener() {} },
+        onStartup: { addListener() {} },
+        onConnect: { addListener() {} },
+        onMessage: {
+          addListener: (fn) => {
+            bgMessageListener = fn;
+          },
+        },
+      },
+      action: { onClicked: { addListener() {} } },
+      sidePanel: { setPanelBehavior: () => Promise.resolve() },
+      windows: {
+        WINDOW_ID_NONE: -1,
+        onFocusChanged: { addListener() {} },
+        onRemoved: { addListener() {} },
+      },
+      tabs: {
+        onUpdated: { addListener() {} },
+        onRemoved: { addListener() {} },
+      },
+      storage: {
+        local: {
+          get: async (keys) => {
+            await new Promise((r) => setTimeout(r, 5));
+            const out = {};
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              if (k in storageState) out[k] = JSON.parse(JSON.stringify(storageState[k]));
+            }
+            return out;
+          },
+          set: async (items) => {
+            await new Promise((r) => setTimeout(r, 5));
+            for (const [k, v] of Object.entries(items)) {
+              storageState[k] = JSON.parse(JSON.stringify(v));
+            }
+          },
+        },
+      },
+    },
+  };
+  bgSandbox.globalThis = bgSandbox;
+
+  vm.runInNewContext(
+    bgSource +
+      '\n;globalThis.__bg27 = { getLocalDateKey, pruneDailyUsageStore, recordDailyTokenUsage, getDailyTokenUsage };',
+    bgSandbox,
+    { filename: 'background.js' },
+  );
+
+  const bgApi = bgSandbox.__bg27;
+  assert.ok(bgMessageListener, 'background.js must register onMessage listener');
+
+  const panelSender = { url: 'chrome-extension://test-ext-id/sidepanel.html' };
+  const sendBg = (msg) =>
+    new Promise((resolve) => {
+      const ret = bgMessageListener(msg, panelSender, resolve);
+      if (ret === false || ret === undefined) resolve(undefined);
+    });
+
+  // (a) Local date key formatting uses local calendar date
+  assert.equal(bgApi.getLocalDateKey(new Date(2026, 11, 3, 23, 45, 0)), '2026-12-03');
+
+  // (b) Concurrent multi-window/panel writes are serialized without losing updates
+  const todayKey = bgApi.getLocalDateKey(new Date());
+  const [r1, r2, r3, r4] = await Promise.all([
+    sendBg({
+      type: 'BROWSERPILOT_RECORD_TOKEN_USAGE',
+      provider: 'gemini',
+      model: 'gemini-4-hydrogen',
+      usage: { promptTokens: 400, completionTokens: 100, totalTokens: 500 },
+      dateKey: todayKey,
+    }),
+    sendBg({
+      type: 'BROWSERPILOT_RECORD_TOKEN_USAGE',
+      provider: 'gemini',
+      model: 'gemini-4-hydrogen',
+      usage: { promptTokens: 600, completionTokens: 150, totalTokens: 750 },
+      dateKey: todayKey,
+    }),
+    sendBg({
+      type: 'BROWSERPILOT_RECORD_TOKEN_USAGE',
+      provider: 'ollama',
+      model: 'qwen2.5:14b',
+      usage: { promptTokens: 1000, completionTokens: 200, totalTokens: 1200 },
+      dateKey: todayKey,
+    }),
+    sendBg({
+      type: 'BROWSERPILOT_RECORD_TOKEN_USAGE',
+      provider: 'lmstudio',
+      model: 'local-model',
+      usage: { promptTokens: 300, completionTokens: 50, totalTokens: 350 },
+      dateKey: todayKey,
+    }),
+  ]);
+
+  assert.ok(r1?.ok && r2?.ok && r3?.ok && r4?.ok, 'All concurrent token usage writes must succeed');
+
+  const todayRes = await sendBg({ type: 'BROWSERPILOT_GET_DAILY_TOKEN_USAGE', dateKey: todayKey });
+  assert.equal(todayRes?.ok, true);
+  assert.equal(todayRes.today.total.promptTokens, 2300, 'Concurrent promptTokens must sum without race loss');
+  assert.equal(todayRes.today.total.completionTokens, 500, 'Concurrent completionTokens must sum without race loss');
+  assert.equal(todayRes.today.total.totalTokens, 2800, 'Concurrent totalTokens must sum without race loss');
+  assert.equal(todayRes.today.total.requestsWithUsage, 4);
+
+  // Provider & model bucketing + local vs cloud separation
+  assert.equal(todayRes.today.byProvider.gemini.isLocal, false);
+  assert.equal(todayRes.today.byProvider.gemini.totalTokens, 1250);
+  assert.equal(todayRes.today.byProvider.gemini.byModel['gemini-4-hydrogen'].totalTokens, 1250);
+  assert.equal(todayRes.today.byProvider.ollama.isLocal, true);
+  assert.equal(todayRes.today.byProvider.ollama.totalTokens, 1200);
+  assert.equal(todayRes.today.byProvider.lmstudio.isLocal, true);
+  assert.equal(todayRes.today.byProvider.lmstudio.totalTokens, 350);
+
+  // Stale records (> 30 days) and malformed keys pruned automatically
+  const persistedDays = storageState.browserpilotDailyTokenUsage.days;
+  assert.equal(persistedDays['2026-10-01'], undefined, 'Stale entry older than 30 days must be pruned');
+  assert.equal(persistedDays['invalid-date'], undefined, 'Malformed date key must be pruned');
+
+  // (c) Date rollover & 30-day boundary pruning (date-independent)
+  storageState.browserpilotDailyTokenUsage = { version: 1, days: {} };
+  const prevDay = await bgApi.recordDailyTokenUsage({
+    provider: 'openai',
+    model: 'gpt-4.1',
+    usage: { promptTokens: 200, completionTokens: 50, totalTokens: 250 },
+    now: new Date(2026, 10, 2, 12, 0, 0), // 2026-11-02 (31 days before 2026-12-03)
+  });
+  assert.equal(prevDay.dateKey, '2026-11-02');
+
+  const boundaryDay = await bgApi.recordDailyTokenUsage({
+    provider: 'anthropic',
+    model: 'claude-sonnet-4-20250514',
+    usage: { promptTokens: 100, completionTokens: 25, totalTokens: 125 },
+    now: new Date(2026, 10, 3, 12, 0, 0), // 2026-11-03 (exactly 30 days before 2026-12-03)
+  });
+  assert.equal(boundaryDay.dateKey, '2026-11-03');
+
+  const nextDay = await bgApi.recordDailyTokenUsage({
+    provider: 'gemini',
+    model: 'gemini-4-hydrogen',
+    usage: { promptTokens: 50, completionTokens: 10, totalTokens: 60 },
+    now: new Date(2026, 11, 3, 0, 5, 0), // 2026-12-03
+  });
+  assert.equal(nextDay.dateKey, '2026-12-03');
+  assert.equal(
+    storageState.browserpilotDailyTokenUsage.days['2026-11-02'],
+    undefined,
+    '31-day-old record must be pruned on rollover',
+  );
+  assert.ok(
+    storageState.browserpilotDailyTokenUsage.days['2026-11-03'],
+    '30-day-old boundary record must be retained',
+  );
+  assert.equal(
+    storageState.browserpilotDailyTokenUsage.days['2026-12-03'].total.totalTokens,
+    60,
+    'New day bucket must start fresh on date rollover',
+  );
+
+  // (d) sidepanel.js UI rendering: #token-usage tooltip + #daily-token-summary
+  class FakeClassList {
+    constructor(initial = []) {
+      this._set = new Set(initial);
+    }
+    add(...cls) {
+      for (const c of cls) this._set.add(c);
+    }
+    remove(...cls) {
+      for (const c of cls) this._set.delete(c);
+    }
+    contains(c) {
+      return this._set.has(c);
+    }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this._set.has(c)) this._set.delete(c);
+        else this._set.add(c);
+        return;
+      }
+      if (force) this._set.add(c);
+      else this._set.delete(c);
+    }
+  }
+
+  const spElements = new Map();
+  const getSpEl = (id) => {
+    if (!spElements.has(id)) {
+      spElements.set(id, {
+        id,
+        value: '',
+        textContent: '',
+        title: '',
+        checked: false,
+        disabled: false,
+        dataset: {},
+        style: {},
+        attrs: {},
+        classList: new FakeClassList(id === 'token-usage' || id === 'hitl-banner' ? ['hidden'] : []),
+        addEventListener() {},
+        setAttribute(k, v) {
+          this.attrs[k] = String(v);
+        },
+        getAttribute(k) {
+          return k in this.attrs ? this.attrs[k] : null;
+        },
+        removeAttribute(k) {
+          delete this.attrs[k];
+        },
+        appendChild() {},
+        querySelectorAll() {
+          return [];
+        },
+      });
+    }
+    return spElements.get(id);
+  };
+
+  const spSandbox = {
+    URL,
+    Date,
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    Set,
+    Map,
+    RegExp,
+    Promise,
+    AbortController,
+    Event: class Event {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
+    console: { log() {}, warn() {}, error() {} },
+    document: {
+      getElementById: getSpEl,
+      createElement: () => getSpEl(`anon-${Math.random()}`),
+    },
+    chrome: {
+      runtime: {
+        connect: () => ({ onMessage: { addListener() {} }, onDisconnect: { addListener() {} }, postMessage() {}, disconnect() {} }),
+        onMessage: { addListener() {} },
+        sendMessage: (msg) => sendBg(msg),
+      },
+      storage: {
+        local: {
+          get: async () => ({}),
+          set: async () => {},
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+  };
+  spSandbox.globalThis = spSandbox;
+  spSandbox.window = spSandbox;
+
+  vm.runInNewContext(
+    spSource +
+      '\n;globalThis.__sp27 = { createTokenUsageState, accumulateTokenUsage, renderTokenUsage, persistDailyTokenUsage, formatDailyTokenSummary };',
+    spSandbox,
+    { filename: 'sidepanel.js' },
+  );
+
+  const spApi = spSandbox.__sp27;
+  const runUsage = spApi.createTokenUsageState();
+  spApi.accumulateTokenUsage(runUsage, { promptTokens: 400, completionTokens: 100, totalTokens: 500 });
+  await spApi.persistDailyTokenUsage('gemini', 'gemini-4-hydrogen', {
+    promptTokens: 400,
+    completionTokens: 100,
+    totalTokens: 500,
+  });
+  await spApi.persistDailyTokenUsage('ollama', 'qwen2.5:14b', {
+    promptTokens: 800,
+    completionTokens: 200,
+    totalTokens: 1000,
+  });
+  spApi.renderTokenUsage(runUsage);
+
+  const badgeEl = getSpEl('token-usage');
+  const dailyEl = getSpEl('daily-token-summary');
+  assert.equal(badgeEl.classList.contains('hidden'), false, '#token-usage should be visible');
+  assert.ok(badgeEl.textContent.includes('500 tok'), 'Primary badge must stay focused on current run');
+  assert.ok(badgeEl.title.includes('Today ('), 'Hover tooltip must include daily total');
+  assert.ok(badgeEl.title.includes('Ollama [local]'), 'Hover tooltip must distinguish local runners');
+  assert.ok(dailyEl.textContent.includes('Gemini (gemini-4-hydrogen)'), 'Settings summary must list provider and model');
+  assert.ok(dailyEl.textContent.includes('Ollama [local] (qwen2.5:14b)'), 'Settings summary must label local runner');
 });
 
 const failedCount = results.filter((r) => !r.ok).length;
