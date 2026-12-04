@@ -758,7 +758,10 @@ function startFixtureServer() {
       );
     }
 
-    if (userPrompt.includes('[INCOGNITO_CODING]')) {
+    if (
+      userPrompt.includes('[INCOGNITO_CODING]') ||
+      userPrompt.includes('Inspect the active tab and solve the problem statement.')
+    ) {
       const toolNames = (body?.tools || []).map((t) => t.function?.name).sort();
       state.incognitoToolNames = toolNames;
       if (toolMsgs.length === 0) {
@@ -2199,33 +2202,36 @@ try {
     await cdp.eval(
       panelSession,
       `(() => {
+        document.getElementById('clear-chat').click();
+        document.getElementById('prompt-input').value = '';
         const solverCb = document.getElementById('solver-toggle');
         solverCb.checked = true;
         solverCb.dispatchEvent(new Event('change', { bubbles: true }));
       })()`,
     );
     await waitFor(
-      () =>
-        cdp.eval(
-          panelSession,
-          `document.getElementById('step-status').textContent === 'Solver mode' && document.getElementById('incognito-toggle').checked === false`,
-        ),
+      () => cdp.eval(panelSession, `document.getElementById('incognito-toggle').checked === false`),
       { label: 'Solver Mode enables and unchecks God Mode' },
     );
 
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('INCOGNITO_SUCCESS')`),
+      { timeoutMs: 12000, label: 'Auto-run INCOGNITO_SUCCESS in chat log with empty prompt' },
+    );
+
+    // Also verify explicit empty-prompt composer submit in Solver Mode
     await cdp.eval(
       panelSession,
       `(() => {
         document.getElementById('clear-chat').click();
-        const input = document.getElementById('prompt-input');
-        input.value = '[INCOGNITO_CODING] Solve Two Sum';
+        document.getElementById('prompt-input').value = '';
         document.getElementById('composer').requestSubmit();
       })()`,
     );
 
     await waitFor(
       () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('INCOGNITO_SUCCESS')`),
-      { timeoutMs: 12000, label: 'INCOGNITO_SUCCESS in chat log' },
+      { timeoutMs: 12000, label: 'Empty-prompt submit INCOGNITO_SUCCESS in chat log' },
     );
 
     assert.deepEqual(
