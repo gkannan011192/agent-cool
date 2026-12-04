@@ -2192,8 +2192,8 @@ try {
       })()`,
     );
     await waitFor(
-      () => cdp.eval(panelSession, `document.getElementById('step-status').textContent === 'Incognito mode'`),
-      { label: 'step-status updates to Incognito mode' },
+      () => cdp.eval(panelSession, `document.getElementById('step-status').textContent === 'Code mode'`),
+      { label: 'step-status updates to Code mode' },
     );
 
     await cdp.eval(
