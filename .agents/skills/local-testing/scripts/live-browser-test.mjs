@@ -758,6 +758,17 @@ function startFixtureServer() {
       );
     }
 
+    if (userPrompt.includes('[INCOGNITO_CODING]')) {
+      const toolNames = (body?.tools || []).map((t) => t.function?.name).sort();
+      state.incognitoToolNames = toolNames;
+      if (toolMsgs.length === 0) {
+        return toolCall('inc1', 'get_page_context', { includeText: true });
+      }
+      return finalMsg(
+        'INCOGNITO_SUCCESS\n```python\ndef two_sum(nums, target):\n    seen = {}\n    for i, x in enumerate(nums):\n        if target - x in seen:\n            return [seen[target - x], i]\n        seen[x] = i\n```',
+      );
+    }
+
     return finalMsg('OK');
   }
 
@@ -2158,6 +2169,91 @@ try {
     assert.equal(ext?.ok, true, 'extract_data inside same-origin iframe must succeed');
     assert.equal(ext.count, 2, `Expected 2 .iframe-card items, got ${ext.count}`);
     assert.ok(ext.items.some((i) => i.text.includes('Iframe Metric A: 100%')));
+  });
+
+  // TEST 12: Incognito Coding Mode (zero overlay, zero DOM stamps, hidden steps, Python code block)
+  await test('Live Chrome: Incognito Coding Mode toggle, zero overlay/DOM stamps, hidden steps & Python code block', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
+    await waitFor(() => cdp.eval(pageSession, `document.readyState === 'complete'`), { label: 'home ready for incognito' });
+
+    // Strip any stale data-browserpilot-id from prior tests on this page
+    await cdp.eval(
+      pageSession,
+      `document.querySelectorAll('[data-browserpilot-id]').forEach((el) => el.removeAttribute('data-browserpilot-id'))`,
+    );
+
+    // Enable Incognito toggle in sidepanel and verify persistence in storage.local
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        const cb = document.getElementById('incognito-toggle');
+        cb.checked = true;
+        cb.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('step-status').textContent === 'Code mode'`),
+      { label: 'step-status updates to Code mode' },
+    );
+
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('clear-chat').click();
+        const input = document.getElementById('prompt-input');
+        input.value = '[INCOGNITO_CODING] Solve Two Sum';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('INCOGNITO_SUCCESS')`),
+      { timeoutMs: 12000, label: 'INCOGNITO_SUCCESS in chat log' },
+    );
+
+    assert.deepEqual(
+      fixture.state.incognitoToolNames,
+      ['extract_data', 'get_page_context'],
+      `Expected read-only incognito toolset, got ${JSON.stringify(fixture.state.incognitoToolNames)}`,
+    );
+
+    const pageFootprint = await cdp.eval(
+      pageSession,
+      `({
+        hasOverlay: !!document.getElementById('browserpilot-overlay-host'),
+        stampedCount: document.querySelectorAll('[data-browserpilot-id]').length,
+      })`,
+    );
+    assert.equal(pageFootprint.hasOverlay, false, 'Incognito Mode must never mount #browserpilot-overlay-host');
+    assert.equal(pageFootprint.stampedCount, 0, 'Incognito Mode must never stamp data-browserpilot-id');
+
+    const chatUi = await cdp.eval(
+      panelSession,
+      `(() => {
+        const msgs = Array.from(document.querySelectorAll('#chat-log .msg.assistant'));
+        const last = msgs[msgs.length - 1];
+        return {
+          hasSteps: !!last?.querySelector('.steps'),
+          lang: last?.querySelector('.code-lang')?.textContent || '',
+          hasCopyBtn: !!last?.querySelector('.code-copy-btn'),
+          codeText: last?.querySelector('pre.code-pre code')?.textContent || '',
+        };
+      })()`,
+    );
+    assert.equal(chatUi.hasSteps, false, 'Incognito Mode must omit .steps trace element');
+    assert.equal(chatUi.lang, 'python', 'Expected python language label on code block');
+    assert.equal(chatUi.hasCopyBtn, true, 'Expected Copy button on code block');
+    assert.ok(chatUi.codeText.includes('def two_sum(nums, target):'), 'Expected rendered Python code block');
+
+    // Reset Incognito toggle back to false
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        const cb = document.getElementById('incognito-toggle');
+        cb.checked = false;
+        cb.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`,
+    );
   });
 
   // TEST 12: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect

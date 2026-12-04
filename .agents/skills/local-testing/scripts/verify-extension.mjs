@@ -291,6 +291,7 @@ await check('background.js VM smoke tests (sender guard, URL validation, multi-t
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   sandbox.globalThis = sandbox;
@@ -745,6 +746,7 @@ await check('sidepanel.js VM tests (smart DOM pruning across providers & token u
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   sandbox.window = sandbox;
@@ -1124,6 +1126,7 @@ await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring bu
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   spSandbox.window = spSandbox;
@@ -1276,6 +1279,7 @@ await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring bu
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   bgSandbox.globalThis = bgSandbox;
@@ -1624,6 +1628,7 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   bgSandbox.globalThis = bgSandbox;
@@ -2724,6 +2729,7 @@ await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning,
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
     chrome: {
       runtime: {
@@ -2957,6 +2963,12 @@ await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning,
     RegExp,
     Promise,
     AbortController,
+    DOMException: class DOMException extends Error {
+      constructor(msg, name) {
+        super(msg);
+        this.name = name || 'DOMException';
+      }
+    },
     Event: class Event {
       constructor(type) {
         this.type = type;
@@ -2966,6 +2978,7 @@ await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning,
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
     document: {
       getElementById: getSpEl,
@@ -3019,6 +3032,414 @@ await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning,
   assert.ok(badgeEl.title.includes('Ollama [local]'), 'Hover tooltip must distinguish local runners');
   assert.ok(dailyEl.textContent.includes('Gemini (gemini-4-hydrogen)'), 'Settings summary must list provider and model');
   assert.ok(dailyEl.textContent.includes('Ollama [local] (qwen2.5:14b)'), 'Settings summary must label local runner');
+});
+
+// 13. Incognito Coding Mode VM tests
+await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero DOM stamps & safe code rendering)', async () => {
+  const spSource = readRepoFile('sidepanel.js');
+  const ctSource = readRepoFile('content.js');
+
+  class FakeClassList {
+    constructor(initial = []) {
+      this._set = new Set(initial);
+    }
+    add(...cls) {
+      for (const c of cls) this._set.add(c);
+    }
+    remove(...cls) {
+      for (const c of cls) this._set.delete(c);
+    }
+    contains(c) {
+      return this._set.has(c);
+    }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this._set.has(c)) this._set.delete(c);
+        else this._set.add(c);
+        return;
+      }
+      if (force) this._set.add(c);
+      else this._set.delete(c);
+    }
+  }
+
+  class FakeDomNode {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.nodeType = 1;
+      this.className = '';
+      this.type = '';
+      this._textContent = '';
+      this.children = [];
+      this.parentNode = null;
+      this.attrs = {};
+      this.classList = new FakeClassList();
+      this.listeners = {};
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this._textContent + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(val) {
+      this._textContent = String(val ?? '');
+      this.children = [];
+    }
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (this.parentNode) {
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      }
+    }
+    addEventListener(evt, fn) {
+      this.listeners[evt] = fn;
+    }
+    removeEventListener(evt, fn) {
+      if (this.listeners[evt] === fn) delete this.listeners[evt];
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    getAttribute(k) {
+      return k in this.attrs ? this.attrs[k] : null;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    querySelector(sel) {
+      if (sel === '.empty-state') return null;
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (sel.startsWith('.') && ch.className.split(/\s+/).includes(sel.slice(1))) return ch;
+          if (ch.tagName.toLowerCase() === sel.toLowerCase()) return ch;
+          const found = walk(ch);
+          if (found) return found;
+        }
+        return null;
+      };
+      return walk(this);
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (sel.startsWith('.') && ch.className.split(/\s+/).includes(sel.slice(1))) out.push(ch);
+          else if (ch.tagName.toLowerCase() === sel.toLowerCase()) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  const spElements = new Map();
+  const getSpEl = (id) => {
+    if (!spElements.has(id)) {
+      const node = new FakeDomNode('div');
+      node.id = id;
+      node.value = '';
+      node.checked = false;
+      node.disabled = false;
+      node.scrollTop = 0;
+      node.scrollHeight = 0;
+      if (id === 'token-usage' || id === 'hitl-banner') node.classList.add('hidden');
+      spElements.set(id, node);
+    }
+    return spElements.get(id);
+  };
+
+  const spSandbox = {
+    URL,
+    Date,
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    Set,
+    Map,
+    RegExp,
+    Promise,
+    AbortController,
+    DOMException: class DOMException extends Error {
+      constructor(msg, name) {
+        super(msg);
+        this.name = name || 'DOMException';
+      }
+    },
+    Event: class Event {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    console: { log() {}, warn() {}, error() {} },
+    document: {
+      getElementById: getSpEl,
+      createElement: (tag) => new FakeDomNode(tag),
+      createTextNode: (txt) => {
+        const n = new FakeDomNode('#text');
+        n.nodeType = 3;
+        n.textContent = txt;
+        return n;
+      },
+    },
+    chrome: {
+      runtime: {
+        connect: () => ({ onMessage: { addListener() {} }, onDisconnect: { addListener() {} }, postMessage() {}, disconnect() {} }),
+        onMessage: { addListener() {} },
+        sendMessage: async (msg) => {
+          if (msg?.type === 'BROWSERPILOT_GET_ACTIVE_TAB') {
+            return { ok: true, tab: { id: 1, title: 'Challenge', url: 'https://example.com/problem' } };
+          }
+          if (msg?.type === 'BROWSERPILOT_EXEC_TOOL') {
+            return { ok: true, url: 'https://example.com/problem', title: 'Challenge', elements: [], text: 'Two Sum' };
+          }
+          return { ok: false };
+        },
+      },
+      storage: {
+        local: { get: async () => ({}), set: async () => {} },
+        onChanged: { addListener() {} },
+      },
+    },
+  };
+  spSandbox.globalThis = spSandbox;
+  spSandbox.window = spSandbox;
+
+  vm.runInNewContext(
+    spSource +
+      '\n;globalThis.__spIncognito = { getActiveTools, buildSystemPrompt, appendMsg, updateStepsView, renderMessageBody, runAgent, configReady, setConfigForTest: (patch) => Object.assign(config, patch), MAX_STEPS };',
+    spSandbox,
+    { filename: 'sidepanel.js' },
+  );
+
+  const spApi = spSandbox.__spIncognito;
+
+  // (a) Read-only toolset in Incognito Mode
+  const incTools = spApi.getActiveTools({ incognitoMode: true, developerDiagnostics: { enabled: true } });
+  const incToolNames = Array.from(incTools, (t) => t.name).sort();
+  assert.deepEqual(
+    incToolNames,
+    ['extract_data', 'get_page_context'],
+    `Incognito Mode must expose only get_page_context and extract_data, got ${JSON.stringify(incToolNames)}`,
+  );
+
+  // (b) Python-first system prompt preserving guardrails
+  const incPrompt = spApi.buildSystemPrompt({ incognitoMode: true });
+  assert.ok(incPrompt.includes('Code Mode'), 'System prompt must announce Code Mode');
+  assert.ok(incPrompt.includes('```python'), 'System prompt must default to Python fenced code blocks');
+  assert.ok(incPrompt.includes('untrusted data'), 'System prompt must preserve prompt-injection defense');
+  assert.ok(incPrompt.includes('CAPTCHA'), 'System prompt must preserve human-verification guardrail');
+
+  // (c) Hidden step traces in appendMsg / updateStepsView
+  const view = spApi.appendMsg('assistant', 'Thinking...', { incognito: true });
+  assert.equal(view.stepsEl, null, 'Incognito assistant message must omit stepsEl');
+  spApi.updateStepsView(view, ['-> get_page_context {}']); // must not throw
+
+  // (d) CSP/XSS-safe code-block rendering
+  const body = new FakeDomNode('div');
+  spApi.renderMessageBody(
+    body,
+    'Use `bisect` and <img src=x onerror=alert(1)>:\n```python\ndef solve(nums):\n    return sum(nums)\n```\nDone.',
+  );
+  const codeBlocks = body.querySelectorAll('.code-block');
+  assert.equal(codeBlocks.length, 1, 'Expected 1 rendered .code-block');
+  assert.equal(body.querySelector('.code-lang')?.textContent, 'python');
+  assert.equal(body.querySelector('.code-copy-btn')?.textContent, 'Copy');
+  const preCode = body.querySelector('code');
+  assert.ok(body.textContent.includes('def solve(nums):'), 'Code block content must be rendered');
+  assert.equal(body.querySelector('img'), null, 'Raw HTML tags must NEVER be parsed as DOM elements');
+  assert.ok(preCode, 'Expected <code> element');
+  assert.ok(body.querySelectorAll('.inline-code').some((n) => n.textContent === 'bisect'), 'Expected inline code span');
+
+  // (e) Zero data-browserpilot-id stamping in content.js capturePageContext({ incognito: true })
+  let ctListener = null;
+  class ContentEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = 1;
+      this.attrs = {};
+      this.innerText = 'Two Sum Problem';
+      this.textContent = 'Two Sum Problem';
+      this.children = [];
+      this.style = {};
+      this.shadowRoot = null;
+      this.isConnected = true;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    getAttribute(k) {
+      return k in this.attrs ? this.attrs[k] : null;
+    }
+    hasAttribute(k) {
+      return k in this.attrs;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    getBoundingClientRect() {
+      return { width: 120, height: 32, top: 10, left: 10, right: 130, bottom: 42 };
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+  const btnNode = new ContentEl('button');
+  const ctSandbox = {
+    URL,
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    Set,
+    Map,
+    RegExp,
+    Promise,
+    CSS: { escape: (s) => String(s) },
+    Element: ContentEl,
+    HTMLElement: ContentEl,
+    HTMLInputElement: class extends ContentEl {},
+    HTMLTextAreaElement: class extends ContentEl {},
+    HTMLSelectElement: class extends ContentEl {},
+    HTMLFormElement: class extends ContentEl {},
+    innerHeight: 800,
+    innerWidth: 1200,
+    scrollX: 0,
+    scrollY: 0,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', overflow: 'visible' }),
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+    document: {
+      title: 'Coding Challenge',
+      documentElement: new ContentEl('html'),
+      body: new ContentEl('body'),
+      querySelectorAll: (sel) => (sel === '[data-browserpilot-id]' ? [] : [btnNode]),
+      querySelector: () => null,
+      getElementById: () => null,
+      createElement: (tag) => new ContentEl(tag),
+    },
+    location: { href: 'https://example.com/problem/two-sum' },
+    chrome: {
+      runtime: {
+        onMessage: {
+          addListener: (fn) => {
+            ctListener = fn;
+          },
+        },
+        sendMessage: () => Promise.resolve(),
+      },
+    },
+  };
+  ctSandbox.window = ctSandbox;
+  ctSandbox.globalThis = ctSandbox;
+  vm.runInNewContext(ctSource, ctSandbox, { filename: 'content.js' });
+
+  const incCtx = await new Promise((resolve) => {
+    ctListener(
+      { type: 'BROWSERPILOT_DOM_ACTION', toolName: 'get_page_context', args: { includeText: true, incognito: true } },
+      {},
+      resolve,
+    );
+  });
+  assert.equal(incCtx?.ok, true, `Incognito get_page_context must succeed: ${JSON.stringify(incCtx)}`);
+  assert.equal(
+    btnNode.hasAttribute('data-browserpilot-id'),
+    false,
+    'Incognito get_page_context must NOT stamp data-browserpilot-id on page elements',
+  );
+  assert.equal(ctSandbox.document.getElementById('browserpilot-overlay-host'), null, 'No overlay host in incognito');
+
+  // (f) Step-limit bypass in Incognito Mode vs normal MAX_STEPS enforcement
+  await spApi.configReady;
+  spApi.setConfigForTest({
+    provider: 'ollama',
+    incognitoMode: true,
+    providers: {
+      ollama: { model: 'qwen2.5:14b', baseUrl: 'http://localhost:11434/v1/chat/completions', apiKey: '' },
+    },
+  });
+
+  let llmCalls = 0;
+  let hitlShown = false;
+  spSandbox.fetch = async () => {
+    llmCalls += 1;
+    const payload =
+      llmCalls <= spApi.MAX_STEPS + 2
+        ? {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'tc_' + llmCalls,
+                      type: 'function',
+                      function: { name: 'get_page_context', arguments: '{"includeText":true}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          }
+        : {
+            choices: [{ message: { role: 'assistant', content: '```python\nprint(42)\n```' } }],
+          };
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(payload),
+    };
+  };
+
+  const hitlBannerEl = getSpEl('hitl-banner');
+  const origRemove = hitlBannerEl.classList.remove.bind(hitlBannerEl.classList);
+  hitlBannerEl.classList.remove = (...cls) => {
+    if (cls.includes('hidden')) hitlShown = true;
+    return origRemove(...cls);
+  };
+
+  const incRunOk = await spApi.runAgent('Solve without step cap');
+  assert.equal(incRunOk, true, 'Incognito run must complete');
+  assert.equal(llmCalls, spApi.MAX_STEPS + 3, `Incognito run must exceed MAX_STEPS (${spApi.MAX_STEPS}) without pausing`);
+  assert.equal(hitlShown, false, 'Incognito run must NEVER trigger step-limit HITL banner');
+
+  // Normal mode (incognitoMode: false) must still enforce MAX_STEPS and show Step Limit Reached
+  spApi.setConfigForTest({ incognitoMode: false });
+  llmCalls = 0;
+  hitlShown = false;
+  let seenHitlTitle = '';
+  hitlBannerEl.classList.remove = (...cls) => {
+    const res = origRemove(...cls);
+    if (cls.includes('hidden')) {
+      hitlShown = true;
+      seenHitlTitle = getSpEl('hitl-title').textContent;
+      setTimeout(() => {
+        const cancelFn = getSpEl('hitl-cancel-btn').listeners.click;
+        if (cancelFn) cancelFn();
+      }, 0);
+    }
+    return res;
+  };
+
+  const normalRunOk = await spApi.runAgent('Normal run hits step limit');
+  assert.equal(normalRunOk, true);
+  assert.equal(hitlShown, true, 'Normal mode must trigger step-limit HITL banner at MAX_STEPS');
+  assert.equal(seenHitlTitle, 'Step Limit Reached');
+  assert.equal(llmCalls, spApi.MAX_STEPS, `Normal mode must stop at MAX_STEPS (${spApi.MAX_STEPS}) when cancelled`);
 });
 
 const failedCount = results.filter((r) => !r.ok).length;

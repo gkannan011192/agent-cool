@@ -121,6 +121,13 @@
         ></textarea>
         <div class="composer-row">
           <span id="step-status" class="muted" aria-live="polite">Autonomous mode</span>
+          <label
+            class="incognito-toggle"
+            title="Code Mode: read-only, zero page overlay/DOM stamps, Python-first chat replies"
+          >
+            <input id="incognito-toggle" type="checkbox" />
+            <span>Code Mode</span>
+          </label>
           <button id="stop-btn" class="btn-danger hidden" type="button">Stop</button>
           <button id="send-btn" class="btn-primary" type="submit">Run</button>
         </div>
