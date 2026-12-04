@@ -242,6 +242,12 @@ textarea {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.mode-toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
 .incognito-toggle {
   display: inline-flex;
   align-items: center;

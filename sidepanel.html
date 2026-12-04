@@ -121,13 +121,22 @@
         ></textarea>
         <div class="composer-row">
           <span id="step-status" class="muted" aria-live="polite">Autonomous mode</span>
-          <label
-            class="incognito-toggle"
-            title="Code Mode: read-only, zero page overlay/DOM stamps, Python-first chat replies"
-          >
-            <input id="incognito-toggle" type="checkbox" />
-            <span>Code Mode</span>
-          </label>
+          <div class="mode-toggles">
+            <label
+              class="incognito-toggle"
+              title="God Mode: silent, read-only, zero page overlay/DOM stamps, unlimited steps"
+            >
+              <input id="incognito-toggle" type="checkbox" />
+              <span>God Mode</span>
+            </label>
+            <label
+              class="incognito-toggle"
+              title="Solver Mode: silent problem-solving in Python with zero page overlay/DOM stamps"
+            >
+              <input id="solver-toggle" type="checkbox" />
+              <span>Solver Mode</span>
+            </label>
+          </div>
           <button id="stop-btn" class="btn-danger hidden" type="button">Stop</button>
           <button id="send-btn" class="btn-primary" type="submit">Run</button>
         </div>

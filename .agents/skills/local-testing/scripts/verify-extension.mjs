@@ -3233,12 +3233,45 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
     `Incognito Mode must expose only get_page_context and extract_data, got ${JSON.stringify(incToolNames)}`,
   );
 
-  // (b) Python-first system prompt preserving guardrails
+  // (b) God Mode & Solver Mode prompts preserving guardrails
   const incPrompt = spApi.buildSystemPrompt({ incognitoMode: true });
-  assert.ok(incPrompt.includes('Code Mode'), 'System prompt must announce Code Mode');
-  assert.ok(incPrompt.includes('```python'), 'System prompt must default to Python fenced code blocks');
-  assert.ok(incPrompt.includes('untrusted data'), 'System prompt must preserve prompt-injection defense');
-  assert.ok(incPrompt.includes('CAPTCHA'), 'System prompt must preserve human-verification guardrail');
+  assert.ok(incPrompt.includes('God Mode'), 'System prompt must announce God Mode');
+  assert.ok(incPrompt.includes('untrusted data'), 'God Mode prompt must preserve prompt-injection defense');
+  assert.ok(incPrompt.includes('CAPTCHA'), 'God Mode prompt must preserve human-verification guardrail');
+
+  const solverTools = spApi.getActiveTools({ solverMode: true, developerDiagnostics: { enabled: true } });
+  assert.deepEqual(
+    Array.from(solverTools, (t) => t.name).sort(),
+    ['extract_data', 'get_page_context'],
+    'Solver Mode must expose only get_page_context and extract_data',
+  );
+  const solverPrompt = spApi.buildSystemPrompt({ solverMode: true });
+  assert.ok(solverPrompt.includes('Solver Mode'), 'Solver prompt must announce Solver Mode');
+  assert.ok(solverPrompt.includes('problem solving'), 'Solver prompt must focus on problem solving');
+  assert.ok(solverPrompt.includes('```python'), 'Solver prompt must default to Python fenced code blocks');
+  assert.ok(solverPrompt.includes('untrusted data'), 'Solver prompt must preserve prompt-injection defense');
+  assert.ok(solverPrompt.includes('CAPTCHA'), 'Solver prompt must preserve human-verification guardrail');
+
+  // Mutual exclusivity between God Mode (#incognito-toggle) and Solver Mode (#solver-toggle)
+  const godEl = getSpEl('incognito-toggle');
+  const solverEl = getSpEl('solver-toggle');
+  const stepStatusEl = getSpEl('step-status');
+  await spApi.configReady;
+  solverEl.checked = true;
+  await solverEl.listeners.change();
+  assert.equal(solverEl.checked, true);
+  assert.equal(godEl.checked, false, 'Enabling Solver Mode must uncheck God Mode');
+  assert.equal(stepStatusEl.textContent, 'Solver mode');
+
+  godEl.checked = true;
+  await godEl.listeners.change();
+  assert.equal(godEl.checked, true);
+  assert.equal(solverEl.checked, false, 'Enabling God Mode must uncheck Solver Mode');
+  assert.equal(stepStatusEl.textContent, 'God mode');
+
+  godEl.checked = false;
+  await godEl.listeners.change();
+  assert.equal(stepStatusEl.textContent, 'Autonomous mode');
 
   // (c) Hidden step traces in appendMsg / updateStepsView
   const view = spApi.appendMsg('assistant', 'Thinking...', { incognito: true });
@@ -3362,11 +3395,12 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   );
   assert.equal(ctSandbox.document.getElementById('browserpilot-overlay-host'), null, 'No overlay host in incognito');
 
-  // (f) Step-limit bypass in Incognito Mode vs normal MAX_STEPS enforcement
+  // (f) Step-limit bypass in God Mode / Solver Mode vs normal MAX_STEPS enforcement
   await spApi.configReady;
   spApi.setConfigForTest({
     provider: 'ollama',
-    incognitoMode: true,
+    incognitoMode: false,
+    solverMode: true,
     providers: {
       ollama: { model: 'qwen2.5:14b', baseUrl: 'http://localhost:11434/v1/chat/completions', apiKey: '' },
     },
@@ -3417,8 +3451,8 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.equal(llmCalls, spApi.MAX_STEPS + 3, `Incognito run must exceed MAX_STEPS (${spApi.MAX_STEPS}) without pausing`);
   assert.equal(hitlShown, false, 'Incognito run must NEVER trigger step-limit HITL banner');
 
-  // Normal mode (incognitoMode: false) must still enforce MAX_STEPS and show Step Limit Reached
-  spApi.setConfigForTest({ incognitoMode: false });
+  // Normal mode (incognitoMode: false, solverMode: false) must still enforce MAX_STEPS and show Step Limit Reached
+  spApi.setConfigForTest({ incognitoMode: false, solverMode: false });
   llmCalls = 0;
   hitlShown = false;
   let seenHitlTitle = '';
