@@ -2274,7 +2274,7 @@ async function runAgent(promptText) {
     currentTabUrl: '',
     promptText,
     steps: 0,
-    stepLimit: MAX_STEPS,
+    stepLimit: incognito ? Infinity : MAX_STEPS,
     consecutiveFailures: 0,
     stopNotice: '',
     fatalStop: false,
@@ -2295,7 +2295,7 @@ async function runAgent(promptText) {
   }
 
   async function ensureStepBudget() {
-    if (runState.steps < runState.stepLimit) return true;
+    if (runState.incognito || runState.steps < runState.stepLimit) return true;
     const shouldContinue = await waitForHITLBanner({
       title: 'Step Limit Reached',
       reason:

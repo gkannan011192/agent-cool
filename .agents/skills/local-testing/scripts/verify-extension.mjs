@@ -291,6 +291,7 @@ await check('background.js VM smoke tests (sender guard, URL validation, multi-t
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   sandbox.globalThis = sandbox;
@@ -745,6 +746,7 @@ await check('sidepanel.js VM tests (smart DOM pruning across providers & token u
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   sandbox.window = sandbox;
@@ -1124,6 +1126,7 @@ await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring bu
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   spSandbox.window = spSandbox;
@@ -1276,6 +1279,7 @@ await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring bu
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   bgSandbox.globalThis = bgSandbox;
@@ -1624,6 +1628,7 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
   };
   bgSandbox.globalThis = bgSandbox;
@@ -2724,6 +2729,7 @@ await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning,
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
     chrome: {
       runtime: {
@@ -2957,6 +2963,12 @@ await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning,
     RegExp,
     Promise,
     AbortController,
+    DOMException: class DOMException extends Error {
+      constructor(msg, name) {
+        super(msg);
+        this.name = name || 'DOMException';
+      }
+    },
     Event: class Event {
       constructor(type) {
         this.type = type;
@@ -2966,6 +2978,7 @@ await check('Issue #27 VM tests (daily token usage bucketing, rollover, pruning,
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
     document: {
       getElementById: getSpEl,
@@ -3084,6 +3097,9 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
     addEventListener(evt, fn) {
       this.listeners[evt] = fn;
     }
+    removeEventListener(evt, fn) {
+      if (this.listeners[evt] === fn) delete this.listeners[evt];
+    }
     setAttribute(k, v) {
       this.attrs[k] = String(v);
     }
@@ -3149,6 +3165,12 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
     RegExp,
     Promise,
     AbortController,
+    DOMException: class DOMException extends Error {
+      constructor(msg, name) {
+        super(msg);
+        this.name = name || 'DOMException';
+      }
+    },
     Event: class Event {
       constructor(type) {
         this.type = type;
@@ -3158,6 +3180,7 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
     clearTimeout,
     addEventListener() {},
     removeEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
     console: { log() {}, warn() {}, error() {} },
     document: {
       getElementById: getSpEl,
@@ -3173,7 +3196,15 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
       runtime: {
         connect: () => ({ onMessage: { addListener() {} }, onDisconnect: { addListener() {} }, postMessage() {}, disconnect() {} }),
         onMessage: { addListener() {} },
-        sendMessage: async () => ({ ok: false }),
+        sendMessage: async (msg) => {
+          if (msg?.type === 'BROWSERPILOT_GET_ACTIVE_TAB') {
+            return { ok: true, tab: { id: 1, title: 'Challenge', url: 'https://example.com/problem' } };
+          }
+          if (msg?.type === 'BROWSERPILOT_EXEC_TOOL') {
+            return { ok: true, url: 'https://example.com/problem', title: 'Challenge', elements: [], text: 'Two Sum' };
+          }
+          return { ok: false };
+        },
       },
       storage: {
         local: { get: async () => ({}), set: async () => {} },
@@ -3186,7 +3217,7 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
 
   vm.runInNewContext(
     spSource +
-      '\n;globalThis.__spIncognito = { getActiveTools, buildSystemPrompt, appendMsg, updateStepsView, renderMessageBody };',
+      '\n;globalThis.__spIncognito = { getActiveTools, buildSystemPrompt, appendMsg, updateStepsView, renderMessageBody, runAgent, configReady, setConfigForTest: (patch) => Object.assign(config, patch), MAX_STEPS };',
     spSandbox,
     { filename: 'sidepanel.js' },
   );
@@ -3330,6 +3361,85 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
     'Incognito get_page_context must NOT stamp data-browserpilot-id on page elements',
   );
   assert.equal(ctSandbox.document.getElementById('browserpilot-overlay-host'), null, 'No overlay host in incognito');
+
+  // (f) Step-limit bypass in Incognito Mode vs normal MAX_STEPS enforcement
+  await spApi.configReady;
+  spApi.setConfigForTest({
+    provider: 'ollama',
+    incognitoMode: true,
+    providers: {
+      ollama: { model: 'qwen2.5:14b', baseUrl: 'http://localhost:11434/v1/chat/completions', apiKey: '' },
+    },
+  });
+
+  let llmCalls = 0;
+  let hitlShown = false;
+  spSandbox.fetch = async () => {
+    llmCalls += 1;
+    const payload =
+      llmCalls <= spApi.MAX_STEPS + 2
+        ? {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'tc_' + llmCalls,
+                      type: 'function',
+                      function: { name: 'get_page_context', arguments: '{"includeText":true}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          }
+        : {
+            choices: [{ message: { role: 'assistant', content: '```python\nprint(42)\n```' } }],
+          };
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(payload),
+    };
+  };
+
+  const hitlBannerEl = getSpEl('hitl-banner');
+  const origRemove = hitlBannerEl.classList.remove.bind(hitlBannerEl.classList);
+  hitlBannerEl.classList.remove = (...cls) => {
+    if (cls.includes('hidden')) hitlShown = true;
+    return origRemove(...cls);
+  };
+
+  const incRunOk = await spApi.runAgent('Solve without step cap');
+  assert.equal(incRunOk, true, 'Incognito run must complete');
+  assert.equal(llmCalls, spApi.MAX_STEPS + 3, `Incognito run must exceed MAX_STEPS (${spApi.MAX_STEPS}) without pausing`);
+  assert.equal(hitlShown, false, 'Incognito run must NEVER trigger step-limit HITL banner');
+
+  // Normal mode (incognitoMode: false) must still enforce MAX_STEPS and show Step Limit Reached
+  spApi.setConfigForTest({ incognitoMode: false });
+  llmCalls = 0;
+  hitlShown = false;
+  let seenHitlTitle = '';
+  hitlBannerEl.classList.remove = (...cls) => {
+    const res = origRemove(...cls);
+    if (cls.includes('hidden')) {
+      hitlShown = true;
+      seenHitlTitle = getSpEl('hitl-title').textContent;
+      setTimeout(() => {
+        const cancelFn = getSpEl('hitl-cancel-btn').listeners.click;
+        if (cancelFn) cancelFn();
+      }, 0);
+    }
+    return res;
+  };
+
+  const normalRunOk = await spApi.runAgent('Normal run hits step limit');
+  assert.equal(normalRunOk, true);
+  assert.equal(hitlShown, true, 'Normal mode must trigger step-limit HITL banner at MAX_STEPS');
+  assert.equal(seenHitlTitle, 'Step Limit Reached');
+  assert.equal(llmCalls, spApi.MAX_STEPS, `Normal mode must stop at MAX_STEPS (${spApi.MAX_STEPS}) when cancelled`);
 });
 
 const failedCount = results.filter((r) => !r.ok).length;
