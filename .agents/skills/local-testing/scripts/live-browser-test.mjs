@@ -2182,7 +2182,7 @@ try {
       `document.querySelectorAll('[data-browserpilot-id]').forEach((el) => el.removeAttribute('data-browserpilot-id'))`,
     );
 
-    // Enable Incognito toggle in sidepanel and verify persistence in storage.local
+    // Enable God Mode toggle first, then switch to Solver Mode and verify mutual exclusivity
     await cdp.eval(
       panelSession,
       `(() => {
@@ -2194,6 +2194,23 @@ try {
     await waitFor(
       () => cdp.eval(panelSession, `document.getElementById('step-status').textContent === 'God mode'`),
       { label: 'step-status updates to God mode' },
+    );
+
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        const solverCb = document.getElementById('solver-toggle');
+        solverCb.checked = true;
+        solverCb.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`,
+    );
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `document.getElementById('step-status').textContent === 'Solver mode' && document.getElementById('incognito-toggle').checked === false`,
+        ),
+      { label: 'Solver Mode enables and unchecks God Mode' },
     );
 
     await cdp.eval(
@@ -2245,11 +2262,11 @@ try {
     assert.equal(chatUi.hasCopyBtn, true, 'Expected Copy button on code block');
     assert.ok(chatUi.codeText.includes('def two_sum(nums, target):'), 'Expected rendered Python code block');
 
-    // Reset Incognito toggle back to false
+    // Reset Solver Mode toggle back to false
     await cdp.eval(
       panelSession,
       `(() => {
-        const cb = document.getElementById('incognito-toggle');
+        const cb = document.getElementById('solver-toggle');
         cb.checked = false;
         cb.dispatchEvent(new Event('change', { bubbles: true }));
       })()`,
