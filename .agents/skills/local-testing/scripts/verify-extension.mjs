@@ -3248,6 +3248,8 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   const solverPrompt = spApi.buildSystemPrompt({ solverMode: true });
   assert.ok(solverPrompt.includes('Solver Mode'), 'Solver prompt must announce Solver Mode');
   assert.ok(solverPrompt.includes('problem solving'), 'Solver prompt must focus on problem solving');
+  assert.ok(solverPrompt.includes('get_page_context'), 'Solver prompt must instruct calling get_page_context first');
+  assert.ok(solverPrompt.includes('extract_data'), 'Solver prompt must instruct using extract_data if truncated');
   assert.ok(solverPrompt.includes('```python'), 'Solver prompt must default to Python fenced code blocks');
   assert.ok(solverPrompt.includes('untrusted data'), 'Solver prompt must preserve prompt-injection defense');
   assert.ok(solverPrompt.includes('CAPTCHA'), 'Solver prompt must preserve human-verification guardrail');
@@ -3474,6 +3476,55 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.equal(hitlShown, true, 'Normal mode must trigger step-limit HITL banner at MAX_STEPS');
   assert.equal(seenHitlTitle, 'Step Limit Reached');
   assert.equal(llmCalls, spApi.MAX_STEPS, `Normal mode must stop at MAX_STEPS (${spApi.MAX_STEPS}) when cancelled`);
+
+  // (g) Auto-run on toggling Solver Mode ON & empty-prompt composer submission
+  let autoRunCalls = 0;
+  let lastAutoPrompt = '';
+  spSandbox.fetch = async (_url, opts) => {
+    autoRunCalls += 1;
+    const body = JSON.parse(opts.body);
+    const userMsg = [...body.messages].reverse().find((m) => m.role === 'user');
+    lastAutoPrompt = userMsg?.content || '';
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: '```python\nprint("ok")\n```' } }],
+        }),
+    };
+  };
+
+  // Normal mode ignores empty submit
+  spApi.setConfigForTest({ provider: 'ollama', incognitoMode: false, solverMode: false });
+  getSpEl('prompt-input').value = '   ';
+  await getSpEl('composer').listeners.submit({ preventDefault() {} });
+  assert.equal(autoRunCalls, 0, 'Normal mode must ignore empty prompt submit');
+
+  // God Mode ignores empty submit
+  spApi.setConfigForTest({ incognitoMode: true, solverMode: false });
+  getSpEl('prompt-input').value = '';
+  await getSpEl('composer').listeners.submit({ preventDefault() {} });
+  assert.equal(autoRunCalls, 0, 'God Mode must ignore empty prompt submit');
+
+  // Toggling Solver Mode ON auto-triggers runAgent with default tab-inspection prompt
+  spApi.setConfigForTest({ incognitoMode: false, solverMode: false });
+  solverEl.checked = true;
+  await solverEl.listeners.change();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(autoRunCalls, 1, 'Toggling Solver Mode ON with valid config must auto-trigger runAgent');
+  assert.equal(
+    lastAutoPrompt,
+    'Inspect the active tab and solve the problem statement.',
+    'Auto-run must use default tab-inspection prompt',
+  );
+
+  // Empty-prompt composer submit in Solver Mode triggers runAgent with default prompt
+  getSpEl('prompt-input').value = '';
+  await getSpEl('composer').listeners.submit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(autoRunCalls, 2, 'Empty-prompt submit in Solver Mode must trigger runAgent');
+  assert.equal(lastAutoPrompt, 'Inspect the active tab and solve the problem statement.');
 });
 
 const failedCount = results.filter((r) => !r.ok).length;
