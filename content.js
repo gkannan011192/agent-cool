@@ -2020,11 +2020,14 @@
     return false;
   }
 
-  function capturePageContext(includeText = true) {
-    // Strip all stale data-browserpilot-id attributes (including across open shadow roots)
-    const staleNodes = queryAllDeep('[data-browserpilot-id]');
-    for (let i = 0; i < staleNodes.length; i++) {
-      staleNodes[i].removeAttribute('data-browserpilot-id');
+  function capturePageContext(includeText = true, options = null) {
+    const incognito = Boolean(options?.incognito);
+    if (!incognito) {
+      // Strip all stale data-browserpilot-id attributes (including across open shadow roots)
+      const staleNodes = queryAllDeep('[data-browserpilot-id]');
+      for (let i = 0; i < staleNodes.length; i++) {
+        staleNodes[i].removeAttribute('data-browserpilot-id');
+      }
     }
 
     const verification = detectHumanVerification();
@@ -2039,7 +2042,9 @@
       if (isCaptchaElement(node)) continue;
 
       const id = 'e' + counter++;
-      node.setAttribute('data-browserpilot-id', id);
+      if (!incognito) {
+        node.setAttribute('data-browserpilot-id', id);
+      }
       const tag = node.tagName.toLowerCase();
       const item = {
         id,
@@ -2368,8 +2373,12 @@
 
     switch (toolName) {
       case 'get_page_context':
-        showScanSweep();
-        return capturePageContext(args.includeText !== false);
+        if (!args?.incognito) {
+          showScanSweep();
+        }
+        return capturePageContext(args.includeText !== false, {
+          incognito: Boolean(args?.incognito),
+        });
 
       case 'click_element': {
         if (isCaptchaElement(null, args)) {
@@ -2703,7 +2712,9 @@
           });
         }
 
-        showExtractionFeedback(matchedNodes, items.length);
+        if (!args?.incognito) {
+          showExtractionFeedback(matchedNodes, items.length);
+        }
 
         return {
           ok: true,
@@ -2746,7 +2757,9 @@
       return;
     }
     if (msg?.type === 'BROWSERPILOT_DOM_ACTION') {
-      setOperatingOverlay(true, msg.toolName, getOverlayModeForTool(msg.toolName));
+      if (!msg.args?.incognito) {
+        setOperatingOverlay(true, msg.toolName, getOverlayModeForTool(msg.toolName));
+      }
       const actionGen = abortGeneration;
       executeAction(msg.toolName, msg.args || {}, actionGen)
         .then(sendResponse)
