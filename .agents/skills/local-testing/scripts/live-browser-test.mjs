@@ -2192,8 +2192,8 @@ try {
       })()`,
     );
     await waitFor(
-      () => cdp.eval(panelSession, `document.getElementById('step-status').textContent === 'Code mode'`),
-      { label: 'step-status updates to Code mode' },
+      () => cdp.eval(panelSession, `document.getElementById('step-status').textContent === 'God mode'`),
+      { label: 'step-status updates to God mode' },
     );
 
     await cdp.eval(

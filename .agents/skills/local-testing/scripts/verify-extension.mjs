@@ -3235,7 +3235,7 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
 
   // (b) Python-first system prompt preserving guardrails
   const incPrompt = spApi.buildSystemPrompt({ incognitoMode: true });
-  assert.ok(incPrompt.includes('Code Mode'), 'System prompt must announce Code Mode');
+  assert.ok(incPrompt.includes('God Mode'), 'System prompt must announce God Mode');
   assert.ok(incPrompt.includes('```python'), 'System prompt must default to Python fenced code blocks');
   assert.ok(incPrompt.includes('untrusted data'), 'System prompt must preserve prompt-injection defense');
   assert.ok(incPrompt.includes('CAPTCHA'), 'System prompt must preserve human-verification guardrail');
