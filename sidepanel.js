@@ -742,6 +742,513 @@ function appendInlineFormattedText(container, text) {
   }
 }
 
+function stripMermaidCommentsAndFrontmatter(source) {
+  let text = String(source || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/%%.*$/, '').trimEnd())
+    .filter((line) => line.trim().length > 0);
+}
+
+function parseMermaidDiagram(source) {
+  const lines = stripMermaidCommentsAndFrontmatter(source);
+  const first = (lines[0] || '').trim();
+  const nodes = new Map();
+  const groups = new Map();
+  const edges = [];
+
+  const ensureNode = (id, patch = {}) => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    if (!nodes.has(cleanId)) {
+      nodes.set(cleanId, { id: cleanId, label: cleanId, icon: 'server', group: null, shape: 'box' });
+    }
+    const cur = nodes.get(cleanId);
+    if (patch.label) cur.label = patch.label;
+    if (patch.icon) cur.icon = patch.icon;
+    if (patch.group) cur.group = patch.group;
+    if (patch.shape) cur.shape = patch.shape;
+    return cur;
+  };
+
+  const ensureGroup = (id, label, icon = 'cloud', parent = null) => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    if (!groups.has(cleanId)) {
+      groups.set(cleanId, { id: cleanId, label: label || cleanId, icon, parent });
+    }
+    return groups.get(cleanId);
+  };
+
+  if (/^sequenceDiagram\b/i.test(first)) {
+    const participants = [];
+    const seenP = new Set();
+    const messages = [];
+    const addP = (id, label) => {
+      const k = id.trim();
+      if (!k || seenP.has(k)) return;
+      seenP.add(k);
+      participants.push({ id: k, label: (label || k).trim() });
+    };
+    for (const raw of lines.slice(1)) {
+      const line = raw.trim();
+      const pm = line.match(/^(?:participant|actor)\s+([^\s]+)(?:\s+as\s+(.+))?$/i);
+      if (pm) {
+        addP(pm[1], pm[2]);
+        continue;
+      }
+      const mm = line.match(/^([^\s:-]+)\s*(->>|-->>|->|-->|-x|--x)\s*([^\s:]+)\s*:\s*(.*)$/i);
+      if (mm) {
+        addP(mm[1]);
+        addP(mm[3]);
+        messages.push({ from: mm[1].trim(), to: mm[3].trim(), dashed: mm[2].startsWith('--'), text: mm[4].trim() });
+      }
+    }
+    return { type: 'sequence', participants, messages };
+  }
+
+  if (/^architecture-beta\b/i.test(first)) {
+    for (const raw of lines.slice(1)) {
+      const line = raw.trim();
+      const gm = line.match(/^group\s+([a-zA-Z0-9_-]+)(?:\(([^)]*)\))?\[([^\]]+)\](?:\s+in\s+([a-zA-Z0-9_-]+))?$/i);
+      if (gm) {
+        ensureGroup(gm[1], gm[3].trim(), (gm[2] || 'cloud').trim(), gm[4] || null);
+        continue;
+      }
+      const sm = line.match(/^service\s+([a-zA-Z0-9_-]+)(?:\(([^)]*)\))?\[([^\]]+)\](?:\s+in\s+([a-zA-Z0-9_-]+))?$/i);
+      if (sm) {
+        ensureNode(sm[1], { label: sm[3].trim(), icon: (sm[2] || 'server').trim(), group: sm[4] || null });
+        continue;
+      }
+      const jm = line.match(/^junction\s+([a-zA-Z0-9_-]+)(?:\s+in\s+([a-zA-Z0-9_-]+))?$/i);
+      if (jm) {
+        ensureNode(jm[1], { label: '•', icon: 'junction', group: jm[2] || null, shape: 'junction' });
+        continue;
+      }
+      const em = line.match(/^([a-zA-Z0-9_-]+)(?::([TBLR]))?\s*(<)?--(>)?\s*(?:([TBLR]):)?([a-zA-Z0-9_-]+)$/i);
+      if (em) {
+        ensureNode(em[1]);
+        ensureNode(em[6]);
+        edges.push({ from: em[1], to: em[6], label: '', bidirectional: Boolean(em[3] && em[4]) });
+      }
+    }
+    return { type: 'graph', direction: 'LR', groups, nodes, edges };
+  }
+
+  // Flowchart / C4 / Class / ERD / Generic node-edge parser
+  let direction = 'TB';
+  const dirMatch = first.match(/^(?:flowchart|graph)\s+(TB|TD|BT|RL|LR)\b/i);
+  if (dirMatch) {
+    direction = dirMatch[1].toUpperCase() === 'LR' || dirMatch[1].toUpperCase() === 'RL' ? 'LR' : 'TB';
+  }
+  const groupStack = [];
+  const parseToken = (tok) => {
+    const t = tok.trim();
+    const m = t.match(/^([a-zA-Z0-9_.-]+)\s*(?:\(\[([^\]]+)\]\)|\[\(([^)]+)\)\]|\[\[([^\]]+)\]\]|\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})$/);
+    if (m) {
+      const id = m[1];
+      const label = (m[2] || m[3] || m[4] || m[5] || m[6] || m[7] || id).replace(/^["']|["']$/g, '');
+      const icon = m[3] ? 'database' : /db|sql|store|dynamo|cosmos|postgres|redis|cache/i.test(label) ? 'database' : /cdn|edge|browser|user|client|internet/i.test(label) ? 'internet' : 'server';
+      ensureNode(id, { label, icon, group: groupStack[groupStack.length - 1] || null });
+      return id;
+    }
+    const bare = t.replace(/^["']|["']$/g, '').split(/\s+/)[0];
+    if (bare) ensureNode(bare, { group: groupStack[groupStack.length - 1] || null });
+    return bare;
+  };
+
+  for (const raw of lines.slice(1)) {
+    const line = raw.trim();
+    const subM = line.match(/^subgraph\s+([^\s\[]+)(?:\s*\[([^\]]+)\])?(.*)$/i);
+    if (subM) {
+      const gid = subM[1];
+      const glabel = (subM[2] || subM[3] || gid).trim().replace(/^["']|["']$/g, '');
+      ensureGroup(gid, glabel);
+      groupStack.push(gid);
+      continue;
+    }
+    if (/^end$/i.test(line)) {
+      groupStack.pop();
+      continue;
+    }
+    // C4 element macros: Container(id, "Label", ...), System(id, "Label"), Person(id, "Label")
+    const c4El = line.match(/^(?:Person|System|System_Ext|Container|ContainerDb|Component|Boundary|System_Boundary|Container_Boundary)\(\s*([^,\s]+)\s*,\s*"([^"]+)"/i);
+    if (c4El) {
+      if (/Boundary$/i.test(line.split('(')[0])) {
+        ensureGroup(c4El[1], c4El[2]);
+        groupStack.push(c4El[1]);
+      } else {
+        const icon = /Db$/i.test(line.split('(')[0]) ? 'database' : /^Person/i.test(line) ? 'internet' : 'server';
+        ensureNode(c4El[1], { label: c4El[2], icon, group: groupStack[groupStack.length - 1] || null });
+      }
+      continue;
+    }
+    if (line === '}') {
+      if (groupStack.length) groupStack.pop();
+      continue;
+    }
+    const c4Rel = line.match(/^Rel(?:_D|_U|_L|_R)?\(\s*([^,\s]+)\s*,\s*([^,\s]+)\s*,\s*"([^"]*)"/i);
+    if (c4Rel) {
+      ensureNode(c4Rel[1]);
+      ensureNode(c4Rel[2]);
+      edges.push({ from: c4Rel[1], to: c4Rel[2], label: c4Rel[3] });
+      continue;
+    }
+    // Flowchart / Class / ERD edges
+    const edgeM = line.match(/^(.+?)\s*(?:-->|-\.->|==>|--o|--\*|<\|--|--\|>|\|\|--o\{|\|\|--\|\{|\}o--\|\||-->\|([^|]+)\|)\s*(.+?)(?:\s*:\s*(.+))?$/);
+    if (edgeM) {
+      let lhs = edgeM[1].trim();
+      let rhs = edgeM[3].trim();
+      let label = (edgeM[2] || edgeM[4] || '').trim();
+      const pipeM = rhs.match(/^\|([^|]+)\|\s*(.+)$/);
+      if (pipeM) {
+        label = pipeM[1].trim();
+        rhs = pipeM[2].trim();
+      }
+      const fromId = parseToken(lhs);
+      const toId = parseToken(rhs);
+      if (fromId && toId) edges.push({ from: fromId, to: toId, label });
+      continue;
+    }
+    // Standalone node declaration
+    if (/^[a-zA-Z0-9_.-]+\s*(?:\[|\(|\{)/.test(line)) {
+      parseToken(line);
+    }
+  }
+  return { type: 'graph', direction, groups, nodes, edges };
+}
+
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+function drawNodeIcon(ctx, iconName, cx, cy, color) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.6;
+  const name = String(iconName || '').toLowerCase();
+  if (name.includes('database') || name.includes('db') || name.includes('sql') || name.includes('redis') || name.includes('dynamo') || name.includes('cosmos')) {
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 5, 7, 3, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 7, cy - 5);
+    ctx.lineTo(cx - 7, cy + 5);
+    ctx.ellipse(cx, cy + 5, 7, 3, 0, 0, Math.PI, false);
+    ctx.lineTo(cx + 7, cy - 5);
+    ctx.stroke();
+  } else if (name.includes('cloud') || name.includes('internet') || name.includes('cdn')) {
+    ctx.beginPath();
+    ctx.arc(cx - 3, cy + 1, 4.5, Math.PI * 0.5, Math.PI * 1.5);
+    ctx.arc(cx + 1, cy - 2, 5, Math.PI, Math.PI * 2);
+    ctx.arc(cx + 5, cy + 1, 3.8, Math.PI * 1.5, Math.PI * 0.5);
+    ctx.closePath();
+    ctx.stroke();
+  } else {
+    ctx.strokeRect(cx - 7, cy - 6, 14, 5);
+    ctx.strokeRect(cx - 7, cy + 1, 14, 5);
+  }
+  ctx.restore();
+}
+
+function renderMermaidToPngDataUrl(source) {
+  if (typeof document === 'undefined') return null;
+  let canvas;
+  try {
+    canvas = document.createElement('canvas');
+  } catch {
+    return null;
+  }
+  if (!canvas || typeof canvas.getContext !== 'function' || typeof canvas.toDataURL !== 'function') {
+    return null;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const parsed = parseMermaidDiagram(source);
+  const scale = 2;
+
+  if (parsed.type === 'sequence' && parsed.participants.length > 0) {
+    const colW = 148;
+    const padX = 28;
+    const topY = 28;
+    const rowH = 44;
+    const width = Math.max(420, padX * 2 + parsed.participants.length * colW);
+    const height = Math.max(220, topY + 70 + Math.max(1, parsed.messages.length) * rowH + 36);
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    ctx.scale(scale, scale);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+
+    const xMap = new Map();
+    parsed.participants.forEach((p, idx) => {
+      const cx = padX + idx * colW + colW / 2;
+      xMap.set(p.id, cx);
+      ctx.fillStyle = '#f1f5f9';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.4;
+      drawRoundedRect(ctx, cx - 56, topY, 112, 34, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(p.label.slice(0, 18), cx, topY + 17);
+
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.moveTo(cx, topY + 34);
+      ctx.lineTo(cx, height - 24);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    parsed.messages.forEach((m, idx) => {
+      const y = topY + 64 + idx * rowH;
+      const x1 = xMap.get(m.from) ?? padX + 40;
+      const x2 = xMap.get(m.to) ?? padX + 140;
+      ctx.save();
+      if (m.dashed) ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = '#2563eb';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(x1, y);
+      ctx.lineTo(x2, y);
+      ctx.stroke();
+      ctx.restore();
+
+      const dir = x2 >= x1 ? 1 : -1;
+      ctx.fillStyle = '#2563eb';
+      ctx.beginPath();
+      ctx.moveTo(x2, y);
+      ctx.lineTo(x2 - dir * 7, y - 4);
+      ctx.lineTo(x2 - dir * 7, y + 4);
+      ctx.closePath();
+      ctx.fill();
+
+      if (m.text) {
+        ctx.fillStyle = '#334155';
+        ctx.font = '500 10.5px system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(m.text.slice(0, 32), (x1 + x2) / 2, y - 8);
+      }
+    });
+
+    return canvas.toDataURL('image/png');
+  }
+
+  const nodeList = Array.from(parsed.nodes.values());
+  if (nodeList.length === 0) return null;
+
+  // Topological / layered placement
+  const inDegree = new Map(nodeList.map((n) => [n.id, 0]));
+  const adj = new Map(nodeList.map((n) => [n.id, []]));
+  for (const e of parsed.edges) {
+    if (adj.has(e.from) && inDegree.has(e.to)) {
+      adj.get(e.from).push(e.to);
+      inDegree.set(e.to, inDegree.get(e.to) + 1);
+    }
+  }
+  const layerOf = new Map();
+  const queue = nodeList.filter((n) => inDegree.get(n.id) === 0).map((n) => n.id);
+  if (queue.length === 0) queue.push(nodeList[0].id);
+  for (const id of queue) layerOf.set(id, 0);
+  let head = 0;
+  while (head < queue.length) {
+    const u = queue[head++];
+    const lu = layerOf.get(u) || 0;
+    for (const v of adj.get(u) || []) {
+      if (!layerOf.has(v)) {
+        layerOf.set(v, lu + 1);
+        queue.push(v);
+      }
+    }
+  }
+  for (const n of nodeList) {
+    if (!layerOf.has(n.id)) layerOf.set(n.id, 0);
+  }
+
+  const layers = new Map();
+  for (const n of nodeList) {
+    const l = layerOf.get(n.id);
+    if (!layers.has(l)) layers.set(l, []);
+    layers.get(l).push(n);
+  }
+
+  const isLR = parsed.direction === 'LR';
+  const nodeW = 148;
+  const nodeH = 52;
+  const gapX = 44;
+  const gapY = 38;
+  const pad = 34;
+
+  const sortedLayers = Array.from(layers.keys()).sort((a, b) => a - b);
+  const maxPerLayer = Math.max(...sortedLayers.map((l) => layers.get(l).length));
+  const width = isLR
+    ? Math.max(460, pad * 2 + sortedLayers.length * nodeW + Math.max(0, sortedLayers.length - 1) * gapX)
+    : Math.max(460, pad * 2 + maxPerLayer * nodeW + Math.max(0, maxPerLayer - 1) * gapX);
+  const height = isLR
+    ? Math.max(260, pad * 2 + maxPerLayer * nodeH + Math.max(0, maxPerLayer - 1) * gapY)
+    : Math.max(260, pad * 2 + sortedLayers.length * nodeH + Math.max(0, sortedLayers.length - 1) * gapY);
+
+  const pos = new Map();
+  sortedLayers.forEach((l, li) => {
+    const items = layers.get(l);
+    items.forEach((n, idx) => {
+      if (isLR) {
+        const totalH = items.length * nodeH + Math.max(0, items.length - 1) * gapY;
+        const startY = (height - totalH) / 2;
+        pos.set(n.id, { x: pad + li * (nodeW + gapX), y: startY + idx * (nodeH + gapY), w: nodeW, h: nodeH });
+      } else {
+        const totalW = items.length * nodeW + Math.max(0, items.length - 1) * gapX;
+        const startX = (width - totalW) / 2;
+        pos.set(n.id, { x: startX + idx * (nodeW + gapX), y: pad + li * (nodeH + gapY), w: nodeW, h: nodeH });
+      }
+    });
+  });
+
+  canvas.width = width * scale;
+  canvas.height = height * scale;
+  ctx.scale(scale, scale);
+
+  // Clean architectural background
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, width, height);
+
+  // Subtle dot grid
+  ctx.fillStyle = '#e2e8f0';
+  for (let gx = 16; gx < width; gx += 20) {
+    for (let gy = 16; gy < height; gy += 20) {
+      ctx.fillRect(gx, gy, 1.2, 1.2);
+    }
+  }
+
+  // Group bounding boxes
+  for (const grp of parsed.groups.values()) {
+    const members = nodeList.filter((n) => n.group === grp.id && pos.has(n.id));
+    if (members.length === 0) continue;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const m of members) {
+      const p = pos.get(m.id);
+      minX = Math.min(minX, p.x);
+      minY = Math.min(minY, p.y);
+      maxX = Math.max(maxX, p.x + p.w);
+      maxY = Math.max(maxY, p.y + p.h);
+    }
+    ctx.save();
+    ctx.fillStyle = 'rgba(13, 148, 136, 0.05)';
+    ctx.strokeStyle = 'rgba(13, 148, 136, 0.4)';
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.3;
+    drawRoundedRect(ctx, minX - 14, minY - 22, maxX - minX + 28, maxY - minY + 36, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = '#0f766e';
+    ctx.font = '700 10.5px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(grp.label, minX - 8, minY - 9);
+  }
+
+  // Edges
+  for (const e of parsed.edges) {
+    const p1 = pos.get(e.from);
+    const p2 = pos.get(e.to);
+    if (!p1 || !p2) continue;
+    let x1, y1, x2, y2;
+    if (isLR) {
+      x1 = p1.x + p1.w;
+      y1 = p1.y + p1.h / 2;
+      x2 = p2.x;
+      y2 = p2.y + p2.h / 2;
+    } else {
+      x1 = p1.x + p1.w / 2;
+      y1 = p1.y + p1.h;
+      x2 = p2.x + p2.w / 2;
+      y2 = p2.y;
+    }
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    ctx.bezierCurveTo(isLR ? mx : x1, isLR ? y1 : my, isLR ? mx : x2, isLR ? y2 : my, x2, y2);
+    ctx.stroke();
+
+    const angle = Math.atan2(y2 - (isLR ? y2 : my), x2 - (isLR ? mx : x2));
+    ctx.fillStyle = '#475569';
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - 7 * Math.cos(angle - Math.PI / 6), y2 - 7 * Math.sin(angle - Math.PI / 6));
+    ctx.lineTo(x2 - 7 * Math.cos(angle + Math.PI / 6), y2 - 7 * Math.sin(angle + Math.PI / 6));
+    ctx.closePath();
+    ctx.fill();
+
+    if (e.label) {
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '500 9.5px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(e.label.slice(0, 20), mx, my - 5);
+    }
+  }
+
+  // Nodes
+  for (const n of nodeList) {
+    const p = pos.get(n.id);
+    if (!p) continue;
+    if (n.shape === 'junction') {
+      ctx.fillStyle = '#0f766e';
+      ctx.beginPath();
+      ctx.arc(p.x + p.w / 2, p.y + p.h / 2, 7, 0, Math.PI * 2);
+      ctx.fill();
+      continue;
+    }
+    ctx.save();
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.08)';
+    ctx.shadowBlur = 8;
+    ctx.shadowOffsetY = 2;
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1.4;
+    drawRoundedRect(ctx, p.x, p.y, p.w, p.h, 9);
+    ctx.fill();
+    ctx.restore();
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1.4;
+    drawRoundedRect(ctx, p.x, p.y, p.w, p.h, 9);
+    ctx.stroke();
+
+    drawNodeIcon(ctx, n.icon, p.x + 20, p.y + p.h / 2, '#0f766e');
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const label = n.label.length > 18 ? n.label.slice(0, 17) + '…' : n.label;
+    ctx.fillText(label, p.x + 36, p.y + p.h / 2);
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
 function renderMessageBody(bodyEl, text) {
   if (!bodyEl) return;
   const content = String(text ?? '');
@@ -756,6 +1263,7 @@ function renderMessageBody(bodyEl, text) {
     }
     const lang = (match[1] || '').trim() || 'code';
     const codeText = match[2].replace(/\r?\n$/, '');
+    const pngDataUrl = lang.toLowerCase() === 'mermaid' ? renderMermaidToPngDataUrl(codeText) : null;
 
     const block = document.createElement('div');
     block.className = 'code-block';
@@ -765,7 +1273,36 @@ function renderMessageBody(bodyEl, text) {
 
     const langEl = document.createElement('span');
     langEl.className = 'code-lang';
-    langEl.textContent = lang;
+    langEl.textContent = pngDataUrl ? 'diagram.png' : lang;
+
+    const actionsEl = document.createElement('div');
+    actionsEl.className = 'code-block-actions';
+
+    if (pngDataUrl) {
+      const downloadLink = document.createElement('a');
+      downloadLink.className = 'code-copy-btn';
+      downloadLink.href = pngDataUrl;
+      downloadLink.download = 'architecture-diagram.png';
+      downloadLink.textContent = 'Download PNG';
+      actionsEl.appendChild(downloadLink);
+    }
+
+    const pre = document.createElement('pre');
+    pre.className = pngDataUrl ? 'code-pre hidden' : 'code-pre';
+    const codeEl = document.createElement('code');
+    codeEl.textContent = codeText;
+    pre.appendChild(codeEl);
+
+    if (pngDataUrl) {
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'code-copy-btn';
+      toggleBtn.textContent = 'Source';
+      toggleBtn.addEventListener('click', () => {
+        pre.classList.toggle('hidden');
+      });
+      actionsEl.appendChild(toggleBtn);
+    }
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
@@ -785,17 +1322,23 @@ function renderMessageBody(bodyEl, text) {
         );
       }
     });
+    actionsEl.appendChild(copyBtn);
 
     header.appendChild(langEl);
-    header.appendChild(copyBtn);
-
-    const pre = document.createElement('pre');
-    pre.className = 'code-pre';
-    const codeEl = document.createElement('code');
-    codeEl.textContent = codeText;
-    pre.appendChild(codeEl);
-
+    header.appendChild(actionsEl);
     block.appendChild(header);
+
+    if (pngDataUrl) {
+      const imgWrap = document.createElement('div');
+      imgWrap.className = 'mermaid-png-wrap';
+      const imgEl = document.createElement('img');
+      imgEl.className = 'mermaid-png';
+      imgEl.src = pngDataUrl;
+      imgEl.alt = 'Architecture diagram (PNG)';
+      imgWrap.appendChild(imgEl);
+      block.appendChild(imgWrap);
+    }
+
     block.appendChild(pre);
     bodyEl.appendChild(block);
 

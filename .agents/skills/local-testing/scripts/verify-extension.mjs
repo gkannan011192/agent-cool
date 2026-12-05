@@ -3225,7 +3225,7 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
 
   vm.runInNewContext(
     spSource +
-      '\n;globalThis.__spIncognito = { getActiveTools, buildSystemPrompt, appendMsg, updateStepsView, renderMessageBody, runAgent, configReady, setConfigForTest: (patch) => Object.assign(config, patch), MAX_STEPS };',
+      '\n;globalThis.__spIncognito = { getActiveTools, buildSystemPrompt, appendMsg, updateStepsView, renderMessageBody, parseMermaidDiagram, runAgent, configReady, setConfigForTest: (patch) => Object.assign(config, patch), MAX_STEPS };',
     spSandbox,
     { filename: 'sidepanel.js' },
   );
@@ -3254,6 +3254,23 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.ok(incPrompt.includes('Azure') && incPrompt.includes('AWS') && incPrompt.includes('OCI') && incPrompt.includes('GCP'), 'God Mode prompt must suggest resource options across Azure, AWS, OCI, and GCP');
   assert.ok(incPrompt.includes('untrusted data'), 'God Mode prompt must preserve prompt-injection defense');
   assert.ok(incPrompt.includes('CAPTCHA'), 'God Mode prompt must preserve human-verification guardrail');
+
+  const archParsed = spApi.parseMermaidDiagram([
+    'architecture-beta',
+    '  group core(cloud)[Core]',
+    '  service api(server)[API] in core',
+    '  service db(database)[DB] in core',
+    '  api:R --> L:db',
+  ].join('\n'));
+  assert.equal(archParsed.type, 'graph');
+  assert.equal(archParsed.groups.size, 1);
+  assert.equal(archParsed.nodes.size, 2);
+  assert.equal(archParsed.edges.length, 1);
+
+  const seqParsed = spApi.parseMermaidDiagram('sequenceDiagram\n  User->>API: GET /');
+  assert.equal(seqParsed.type, 'sequence');
+  assert.equal(seqParsed.participants.length, 2);
+  assert.equal(seqParsed.messages.length, 1);
 
   const stepStatusEl = getSpEl('step-status');
   await spApi.configReady;

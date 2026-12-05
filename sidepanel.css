@@ -295,6 +295,11 @@ textarea {
   color: var(--muted);
   text-transform: lowercase;
 }
+.code-block-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .code-copy-btn {
   padding: 2px 7px;
   font-size: 10px;
@@ -303,6 +308,21 @@ textarea {
   background: transparent;
   color: var(--text);
   border: 1px solid var(--border);
+  text-decoration: none;
+  cursor: pointer;
+}
+.mermaid-png-wrap {
+  padding: 8px;
+  background: #ffffff;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: center;
+}
+.mermaid-png {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
 }
 .code-pre {
   margin: 0;
