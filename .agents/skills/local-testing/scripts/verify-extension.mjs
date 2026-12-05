@@ -3225,7 +3225,7 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
 
   vm.runInNewContext(
     spSource +
-      '\n;globalThis.__spIncognito = { getActiveTools, buildSystemPrompt, appendMsg, updateStepsView, renderMessageBody, parseMermaidDiagram, runAgent, configReady, setConfigForTest: (patch) => Object.assign(config, patch), MAX_STEPS };',
+      '\n;globalThis.__spIncognito = { getActiveTools, buildSystemPrompt, appendMsg, updateStepsView, renderMessageBody, parseMermaidDiagram, parseClassifierOutput, runAgent, configReady, setConfigForTest: (patch) => Object.assign(config, patch), MAX_STEPS };',
     spSandbox,
     { filename: 'sidepanel.js' },
   );
@@ -3250,9 +3250,11 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.ok(incPrompt.includes('top 2 solutions'), 'God Mode prompt must require top 2 solutions for Problem solving');
   assert.ok(incPrompt.includes('```python'), 'God Mode prompt must require Python code blocks');
   assert.ok(incPrompt.includes('functional and non-functional'), 'God Mode prompt must extract functional and non-functional objectives');
+  assert.ok(incPrompt.includes('ONLY include programming language code blocks when the task is 1) Problem solving'), 'God Mode prompt must forbid code outside Problem solving');
   assert.ok(incPrompt.includes('Back-of-the-Napkin Calculations'), 'God Mode prompt must require Back-of-the-Napkin Calculations for HLD');
+  assert.ok(incPrompt.includes('Inside the Mermaid diagram node labels themselves'), 'God Mode prompt must embed cloud/DB options inside HLD Mermaid diagram');
   assert.ok(incPrompt.includes('design-pattern-review'), 'God Mode prompt must reference design-pattern-review skill for LLD');
-  assert.ok(incPrompt.includes('```java'), 'God Mode prompt must default to Java for LLD class/entity definitions');
+  assert.ok(incPrompt.includes('classDiagram') && incPrompt.includes('<<Strategy>>'), 'God Mode prompt must emphasize class diagrams with pattern annotations for LLD');
   assert.ok(incPrompt.includes('```mermaid'), 'God Mode prompt must format diagrams with Mermaid');
   assert.ok(incPrompt.includes('Azure') && incPrompt.includes('AWS') && incPrompt.includes('OCI') && incPrompt.includes('GCP'), 'God Mode prompt must suggest resource options across Azure, AWS, OCI, and GCP');
   assert.ok(incPrompt.includes('untrusted data'), 'God Mode prompt must preserve prompt-injection defense');
@@ -3274,6 +3276,19 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.equal(seqParsed.type, 'sequence');
   assert.equal(seqParsed.participants.length, 2);
   assert.equal(seqParsed.messages.length, 1);
+
+  const clsParsed = spApi.parseMermaidDiagram([
+    'classDiagram',
+    '  class PricingStrategy {',
+    '    <<Strategy>>',
+    '    +calculate(amount): double',
+    '  }',
+    '  OrderService o-- PricingStrategy : delegates',
+  ].join('\n'));
+  assert.equal(clsParsed.type, 'class');
+  assert.equal(clsParsed.classes.get('PricingStrategy')?.stereotype, 'Strategy');
+  assert.equal(clsParsed.classes.get('PricingStrategy')?.methods.length, 1);
+  assert.equal(clsParsed.edges.length, 1);
 
   const stepStatusEl = getSpEl('step-status');
   await spApi.configReady;
@@ -3528,6 +3543,54 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.equal(
     autoInvokePrompt,
     'Inspect the active tab, classify the task (Problem solving, High Level Design, or Lower Level Design), and provide the complete response.',
+  );
+
+  // (i) Decision / Classifier Model (local Ollama or specific model ID) two-stage classification
+  assert.equal(spApi.parseClassifierOutput('1) Problem solving'), '1) Problem solving');
+  assert.equal(spApi.parseClassifierOutput('2) High Level Design'), '2) High Level Design');
+  assert.equal(spApi.parseClassifierOutput('3) Lower Level Design'), '3) Lower Level Design');
+  assert.equal(spApi.parseClassifierOutput('LLD'), '3) Lower Level Design');
+
+  const stageUrls = [];
+  let mainPromptSeen = '';
+  spApi.setConfigForTest({
+    provider: 'ollama',
+    providers: {
+      ollama: { model: 'qwen2.5:14b', baseUrl: 'http://localhost:11434/v1/chat/completions', apiKey: '' },
+    },
+    classifier: {
+      enabled: true,
+      provider: 'custom',
+      model: 'qwen2.5:3b',
+      baseUrl: 'http://127.0.0.1:9999/v1/chat/completions',
+      apiKey: '',
+    },
+  });
+  spSandbox.fetch = async (url, opts) => {
+    stageUrls.push(url);
+    const body = JSON.parse(opts.body);
+    if (String(url).includes('9999')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: '3) Lower Level Design' } }] }),
+      };
+    }
+    const userMsg = [...body.messages].reverse().find((m) => m.role === 'user');
+    mainPromptSeen = userMsg?.content || '';
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'LLD done' } }] }),
+    };
+  };
+  const clsRunOk = await spApi.runAgent('Design a Parking Lot');
+  assert.equal(clsRunOk, true);
+  assert.equal(stageUrls.length, 2, 'Two-stage run must call decision model then main model');
+  assert.ok(String(stageUrls[0]).includes('9999'), 'First call must go to decision classifier model');
+  assert.ok(
+    mainPromptSeen.includes('[Decision Classifier]: Classified as "3) Lower Level Design"'),
+    'Main model must receive confirmed classification from decision model',
   );
 });
 

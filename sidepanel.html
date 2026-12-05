@@ -74,6 +74,51 @@
           />
         </label>
         <div class="settings-section">
+          <div class="settings-section-title">Decision / Classifier Model (Optional)</div>
+          <label class="toggle-field">
+            <input id="classifier-enabled-input" type="checkbox" />
+            <span>Use separate model for initial classification</span>
+          </label>
+          <div id="classifier-fields" class="hidden">
+            <label class="field">
+              <span>Decision Provider</span>
+              <select id="classifier-provider-select">
+                <option value="ollama">Ollama (Local)</option>
+                <option value="lmstudio">LM Studio (Local)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="custom">Custom OpenAI-Compatible</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Decision Model ID</span>
+              <input id="classifier-model-input" type="text" value="qwen2.5:3b" autocomplete="off" spellcheck="false" />
+            </label>
+            <label id="classifier-baseurl-field" class="field">
+              <span>Decision Endpoint URL</span>
+              <input
+                id="classifier-baseurl-input"
+                type="text"
+                placeholder="http://localhost:11434/v1/chat/completions"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+            <label id="classifier-key-field" class="field hidden">
+              <span>Decision API Key (optional if same provider)</span>
+              <input
+                id="classifier-apikey-input"
+                type="password"
+                placeholder="API key (or blank to reuse provider key)"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+          </div>
+        </div>
+        <div class="settings-section">
           <div class="settings-section-title">Developer Diagnostics</div>
           <label class="toggle-field">
             <input id="diagnostics-enabled-input" type="checkbox" />
