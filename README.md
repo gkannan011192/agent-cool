@@ -8,7 +8,7 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or exte
 
 ## Demo
 
-![AgentHelper Demo](assets/browserpilot-demo.gif)
+![AgentHelper Demo](assets/agenthelper-demo.gif)
 
 ---
 
@@ -150,7 +150,7 @@ AgentHelper pauses and asks for your explicit confirmation in the side panel (`#
 │   └── icon128.png          # 128×128 extension icon
 ├── AGENTS.md                # Shared repository guide for AI coding agents
 ├── assets/
-│   └── browserpilot-demo.gif  # Demo recording embedded in README
+│   └── agenthelper-demo.gif  # Demo recording embedded in README
 ├── scripts/
 │   └── build.mjs            # Zero-dependency builder for Chrome, Firefox, and Safari bundles
 └── README.md                # Project documentation
