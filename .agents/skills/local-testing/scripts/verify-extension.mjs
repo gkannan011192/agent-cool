@@ -3251,6 +3251,8 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.ok(incPrompt.includes('```python'), 'God Mode prompt must require Python code blocks');
   assert.ok(incPrompt.includes('functional and non-functional'), 'God Mode prompt must extract functional and non-functional objectives');
   assert.ok(incPrompt.includes('Back-of-the-Napkin Calculations'), 'God Mode prompt must require Back-of-the-Napkin Calculations for HLD');
+  assert.ok(incPrompt.includes('design-pattern-review'), 'God Mode prompt must reference design-pattern-review skill for LLD');
+  assert.ok(incPrompt.includes('```java'), 'God Mode prompt must default to Java for LLD class/entity definitions');
   assert.ok(incPrompt.includes('```mermaid'), 'God Mode prompt must format diagrams with Mermaid');
   assert.ok(incPrompt.includes('Azure') && incPrompt.includes('AWS') && incPrompt.includes('OCI') && incPrompt.includes('GCP'), 'God Mode prompt must suggest resource options across Azure, AWS, OCI, and GCP');
   assert.ok(incPrompt.includes('untrusted data'), 'God Mode prompt must preserve prompt-injection defense');
@@ -3481,6 +3483,51 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
     lastAutoPrompt,
     'Inspect the active tab, classify the task (Problem solving, High Level Design, or Lower Level Design), and provide the complete response.',
     'Empty submit must use God Mode default prompt',
+  );
+
+  // (h) Auto-invoke on sidepanel load with valid saved config (without prompt or click)
+  let autoInvokeCalls = 0;
+  let autoInvokePrompt = '';
+  const autoSandbox = {
+    ...spSandbox,
+    fetch: async (_url, opts) => {
+      autoInvokeCalls += 1;
+      const body = JSON.parse(opts.body);
+      const userMsg = [...body.messages].reverse().find((m) => m.role === 'user');
+      autoInvokePrompt = userMsg?.content || '';
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] }),
+      };
+    },
+    chrome: {
+      ...spSandbox.chrome,
+      storage: {
+        local: {
+          get: async () => ({
+            browserpilotConfig: {
+              configVersion: 2,
+              provider: 'ollama',
+              providers: {
+                ollama: { model: 'qwen2.5:14b', baseUrl: 'http://localhost:11434/v1/chat/completions', apiKey: '' },
+              },
+            },
+          }),
+          set: async () => {},
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+  };
+  autoSandbox.globalThis = autoSandbox;
+  autoSandbox.window = autoSandbox;
+  vm.runInNewContext(spSource, autoSandbox, { filename: 'sidepanel.js' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(autoInvokeCalls, 1, 'Sidepanel load with valid config must auto-invoke without prompt or click');
+  assert.equal(
+    autoInvokePrompt,
+    'Inspect the active tab, classify the task (Problem solving, High Level Design, or Lower Level Design), and provide the complete response.',
   );
 });
 
