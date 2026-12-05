@@ -3250,6 +3250,7 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.ok(incPrompt.includes('top 2 solutions'), 'God Mode prompt must require top 2 solutions for Problem solving');
   assert.ok(incPrompt.includes('```python'), 'God Mode prompt must require Python code blocks');
   assert.ok(incPrompt.includes('functional and non-functional'), 'God Mode prompt must extract functional and non-functional objectives');
+  assert.ok(incPrompt.includes('Back-of-the-Napkin Calculations'), 'God Mode prompt must require Back-of-the-Napkin Calculations for HLD');
   assert.ok(incPrompt.includes('```mermaid'), 'God Mode prompt must format diagrams with Mermaid');
   assert.ok(incPrompt.includes('Azure') && incPrompt.includes('AWS') && incPrompt.includes('OCI') && incPrompt.includes('GCP'), 'God Mode prompt must suggest resource options across Azure, AWS, OCI, and GCP');
   assert.ok(incPrompt.includes('untrusted data'), 'God Mode prompt must preserve prompt-injection defense');
