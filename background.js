@@ -1,6 +1,6 @@
 'use strict';
 
-// BrowserPilot Cross-Browser Background Script (Manifest V3)
+// AgentHelper Cross-Browser Background Script (Manifest V3)
 
 const ext = globalThis.browser ?? globalThis.chrome;
 
@@ -508,7 +508,7 @@ function checkDiagnosticsAllowed(tabUrl, diagnosticsConfig) {
   if (!diagnosticsConfig || diagnosticsConfig.enabled !== true) {
     return {
       allowed: false,
-      error: 'Developer Diagnostics is disabled. Enable it in BrowserPilot Settings.',
+      error: 'Developer Diagnostics is disabled. Enable it in AgentHelper Settings.',
     };
   }
   if (!isNormalWebUrl(tabUrl)) {
@@ -673,7 +673,7 @@ if (!ext.sidePanel && ext.action?.onClicked) {
       try {
         await openOrFocusCompanionWindow();
       } catch (err) {
-        console.error('Failed to open BrowserPilot companion window:', err);
+        console.error('Failed to open AgentHelper companion window:', err);
       } finally {
         companionOpenPromise = null;
       }
@@ -782,7 +782,7 @@ async function ensureContentScript(tabId, tabUrl = '') {
       }
       if (!hasPerm) {
         throw new Error(
-          'Site access permission has not been granted. On Firefox, open Add-ons Manager (about:addons) → BrowserPilot → Permissions and enable "Access your data for all websites", then retry.'
+          'Site access permission has not been granted. On Firefox, open Add-ons Manager (about:addons) → AgentHelper → Permissions and enable "Access your data for all websites", then retry.'
         );
       }
     }

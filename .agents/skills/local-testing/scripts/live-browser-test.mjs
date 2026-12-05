@@ -1118,11 +1118,11 @@ try {
     assert.ok(mutTexts.includes('Applied:Ada Lovelace:pro'), `Expected form submit mutation, got: ${JSON.stringify(mutTexts)}`);
     assert.ok(mutTexts.includes('Shadow Clicked'), `Expected Shadow DOM button click mutation, got: ${JSON.stringify(mutTexts)}`);
 
-    // Verify extract_data excluded BrowserPilot's live overlay UI
+    // Verify extract_data excluded AgentHelper's live overlay UI
     assert.ok(fixture.state.lastExtractResult?.ok, 'extract_data should succeed');
     const extractedTexts = fixture.state.lastExtractResult.items.map((i) => i.text).join('\n');
     assert.ok(extractedTexts.includes('Alpha Item'), 'Expected real page item in extract_data');
-    assert.ok(!extractedTexts.includes('BrowserPilot'), 'Live overlay UI leaked into extract_data!');
+    assert.ok(!extractedTexts.includes('AgentHelper'), 'Live overlay UI leaked into extract_data!');
 
     // Verify real navigation to /checkout completed
     const finalPageState = await cdp.eval(

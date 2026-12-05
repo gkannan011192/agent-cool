@@ -32,7 +32,7 @@ function buildManifest(target) {
   if (target === 'chrome') {
     m.action = {
       ...m.action,
-      default_title: 'Open BrowserPilot Side Panel',
+      default_title: 'Open AgentHelper Side Panel',
       ...(icons ? { default_icon: structuredClone(icons) } : {}),
     };
     return m;
@@ -45,17 +45,17 @@ function buildManifest(target) {
     m.background = { scripts: ['background.js'] };
     m.action = {
       ...m.action,
-      default_title: 'Open BrowserPilot Sidebar',
+      default_title: 'Open AgentHelper Sidebar',
       ...(icons ? { default_icon: structuredClone(icons) } : {}),
     };
     m.sidebar_action = {
       default_panel: 'sidepanel.html',
-      default_title: 'BrowserPilot',
+      default_title: 'AgentHelper',
       ...(icons ? { default_icon: structuredClone(icons) } : {}),
     };
     m.browser_specific_settings = {
       gecko: {
-        id: 'browserpilot@gkannan.dev',
+        id: 'agenthelper@gkannan.dev',
         strict_min_version: '109.0',
       },
     };
@@ -66,7 +66,7 @@ function buildManifest(target) {
     m.background = { scripts: ['background.js'], persistent: false };
     m.action = {
       ...m.action,
-      default_title: 'Open BrowserPilot',
+      default_title: 'Open AgentHelper',
       ...(icons ? { default_icon: structuredClone(icons) } : {}),
     };
     return m;

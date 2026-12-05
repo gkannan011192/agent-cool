@@ -1,4 +1,4 @@
-// BrowserPilot Content Script — DOM Indexer & Autonomous Action Executor
+// AgentHelper Content Script — DOM Indexer & Autonomous Action Executor
 (() => {
   'use strict';
 
@@ -1532,7 +1532,7 @@
       setOverlayMode(currentOverlayMode);
       if (refs.hudText) {
         refs.hudText.textContent =
-          'BrowserPilot is operating on this tab' + (actionText ? ' · ' + actionText : '');
+          'AgentHelper is operating on this tab' + (actionText ? ' · ' + actionText : '');
       }
       if (!wasActive) {
         triggerFramePulse('data-activating', 520);
