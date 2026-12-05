@@ -1205,16 +1205,24 @@ await check('Issue #16 VM tests (defaults, localhost scoping, content.js ring bu
 
   const disabledTools = sp.getActiveTools({ developerDiagnostics: { enabled: false, localhostOnly: true } });
   const enabledTools = sp.getActiveTools({ developerDiagnostics: { enabled: true, localhostOnly: true } });
-  assert.ok(!disabledTools.some((t) => t.name === 'get_page_diagnostics'), 'get_page_diagnostics must be omitted when disabled');
-  assert.ok(enabledTools.some((t) => t.name === 'get_page_diagnostics'), 'get_page_diagnostics must be included when enabled');
+  assert.deepEqual(
+    Array.from(disabledTools, (t) => t.name).sort(),
+    ['extract_data', 'get_page_context'],
+    'God Mode must expose only read-only tools when diagnostics disabled',
+  );
+  assert.deepEqual(
+    Array.from(enabledTools, (t) => t.name).sort(),
+    ['extract_data', 'get_page_context'],
+    'God Mode must expose only read-only tools even when diagnostics enabled',
+  );
 
   assert.ok(
-    !sp.buildSystemPrompt({ developerDiagnostics: { enabled: false } }).includes('get_page_diagnostics'),
-    'System prompt should not advertise get_page_diagnostics when disabled',
+    sp.buildSystemPrompt({ developerDiagnostics: { enabled: false } }).includes('God Mode'),
+    'System prompt must use God Mode',
   );
   assert.ok(
-    sp.buildSystemPrompt({ developerDiagnostics: { enabled: true } }).includes('get_page_diagnostics'),
-    'System prompt should mention get_page_diagnostics when enabled',
+    !sp.buildSystemPrompt({ developerDiagnostics: { enabled: true } }).includes('get_page_diagnostics'),
+    'God Mode system prompt should not advertise get_page_diagnostics',
   );
 
   // Verify all 3 provider adapters map activeTools (and not hardcoded TOOLS)
@@ -3233,47 +3241,23 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
     `Incognito Mode must expose only get_page_context and extract_data, got ${JSON.stringify(incToolNames)}`,
   );
 
-  // (b) God Mode & Solver Mode prompts preserving guardrails
+  // (b) God Mode prompt preserving classification, Mermaid, multi-cloud & guardrails
   const incPrompt = spApi.buildSystemPrompt({ incognitoMode: true });
   assert.ok(incPrompt.includes('God Mode'), 'System prompt must announce God Mode');
+  assert.ok(incPrompt.includes('Problem solving'), 'God Mode prompt must classify Problem solving');
+  assert.ok(incPrompt.includes('High Level Design'), 'God Mode prompt must classify High Level Design');
+  assert.ok(incPrompt.includes('Lower Level Design'), 'God Mode prompt must classify Lower Level Design');
+  assert.ok(incPrompt.includes('top 2 solutions'), 'God Mode prompt must require top 2 solutions for Problem solving');
+  assert.ok(incPrompt.includes('```python'), 'God Mode prompt must require Python code blocks');
+  assert.ok(incPrompt.includes('functional and non-functional'), 'God Mode prompt must extract functional and non-functional objectives');
+  assert.ok(incPrompt.includes('```mermaid'), 'God Mode prompt must format diagrams with Mermaid');
+  assert.ok(incPrompt.includes('Azure') && incPrompt.includes('AWS') && incPrompt.includes('OCI') && incPrompt.includes('GCP'), 'God Mode prompt must suggest resource options across Azure, AWS, OCI, and GCP');
   assert.ok(incPrompt.includes('untrusted data'), 'God Mode prompt must preserve prompt-injection defense');
   assert.ok(incPrompt.includes('CAPTCHA'), 'God Mode prompt must preserve human-verification guardrail');
 
-  const solverTools = spApi.getActiveTools({ solverMode: true, developerDiagnostics: { enabled: true } });
-  assert.deepEqual(
-    Array.from(solverTools, (t) => t.name).sort(),
-    ['extract_data', 'get_page_context'],
-    'Solver Mode must expose only get_page_context and extract_data',
-  );
-  const solverPrompt = spApi.buildSystemPrompt({ solverMode: true });
-  assert.ok(solverPrompt.includes('Solver Mode'), 'Solver prompt must announce Solver Mode');
-  assert.ok(solverPrompt.includes('problem solving'), 'Solver prompt must focus on problem solving');
-  assert.ok(solverPrompt.includes('get_page_context'), 'Solver prompt must instruct calling get_page_context first');
-  assert.ok(solverPrompt.includes('extract_data'), 'Solver prompt must instruct using extract_data if truncated');
-  assert.ok(solverPrompt.includes('```python'), 'Solver prompt must default to Python fenced code blocks');
-  assert.ok(solverPrompt.includes('untrusted data'), 'Solver prompt must preserve prompt-injection defense');
-  assert.ok(solverPrompt.includes('CAPTCHA'), 'Solver prompt must preserve human-verification guardrail');
-
-  // Mutual exclusivity between God Mode (#incognito-toggle) and Solver Mode (#solver-toggle)
-  const godEl = getSpEl('incognito-toggle');
-  const solverEl = getSpEl('solver-toggle');
   const stepStatusEl = getSpEl('step-status');
   await spApi.configReady;
-  solverEl.checked = true;
-  await solverEl.listeners.change();
-  assert.equal(solverEl.checked, true);
-  assert.equal(godEl.checked, false, 'Enabling Solver Mode must uncheck God Mode');
-  assert.equal(stepStatusEl.textContent, 'Solver mode');
-
-  godEl.checked = true;
-  await godEl.listeners.change();
-  assert.equal(godEl.checked, true);
-  assert.equal(solverEl.checked, false, 'Enabling God Mode must uncheck Solver Mode');
   assert.equal(stepStatusEl.textContent, 'God mode');
-
-  godEl.checked = false;
-  await godEl.listeners.change();
-  assert.equal(stepStatusEl.textContent, 'Autonomous mode');
 
   // (c) Hidden step traces in appendMsg / updateStepsView
   const view = spApi.appendMsg('assistant', 'Thinking...', { incognito: true });
@@ -3397,12 +3381,12 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   );
   assert.equal(ctSandbox.document.getElementById('browserpilot-overlay-host'), null, 'No overlay host in incognito');
 
-  // (f) Step-limit bypass in God Mode / Solver Mode vs normal MAX_STEPS enforcement
+  // (f) Step-limit bypass in God Mode
   await spApi.configReady;
   spApi.setConfigForTest({
     provider: 'ollama',
-    incognitoMode: false,
-    solverMode: true,
+    incognitoMode: true,
+    solverMode: false,
     providers: {
       ollama: { model: 'qwen2.5:14b', baseUrl: 'http://localhost:11434/v1/chat/completions', apiKey: '' },
     },
@@ -3448,36 +3432,12 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
     return origRemove(...cls);
   };
 
-  const incRunOk = await spApi.runAgent('Solve without step cap');
-  assert.equal(incRunOk, true, 'Incognito run must complete');
-  assert.equal(llmCalls, spApi.MAX_STEPS + 3, `Incognito run must exceed MAX_STEPS (${spApi.MAX_STEPS}) without pausing`);
-  assert.equal(hitlShown, false, 'Incognito run must NEVER trigger step-limit HITL banner');
+  const incRunOk = await spApi.runAgent('Inspect without step cap');
+  assert.equal(incRunOk, true, 'God Mode run must complete');
+  assert.equal(llmCalls, spApi.MAX_STEPS + 3, `God Mode run must exceed MAX_STEPS (${spApi.MAX_STEPS}) without pausing`);
+  assert.equal(hitlShown, false, 'God Mode run must NEVER trigger step-limit HITL banner');
 
-  // Normal mode (incognitoMode: false, solverMode: false) must still enforce MAX_STEPS and show Step Limit Reached
-  spApi.setConfigForTest({ incognitoMode: false, solverMode: false });
-  llmCalls = 0;
-  hitlShown = false;
-  let seenHitlTitle = '';
-  hitlBannerEl.classList.remove = (...cls) => {
-    const res = origRemove(...cls);
-    if (cls.includes('hidden')) {
-      hitlShown = true;
-      seenHitlTitle = getSpEl('hitl-title').textContent;
-      setTimeout(() => {
-        const cancelFn = getSpEl('hitl-cancel-btn').listeners.click;
-        if (cancelFn) cancelFn();
-      }, 0);
-    }
-    return res;
-  };
-
-  const normalRunOk = await spApi.runAgent('Normal run hits step limit');
-  assert.equal(normalRunOk, true);
-  assert.equal(hitlShown, true, 'Normal mode must trigger step-limit HITL banner at MAX_STEPS');
-  assert.equal(seenHitlTitle, 'Step Limit Reached');
-  assert.equal(llmCalls, spApi.MAX_STEPS, `Normal mode must stop at MAX_STEPS (${spApi.MAX_STEPS}) when cancelled`);
-
-  // (g) Auto-run on toggling Solver Mode ON & empty-prompt composer submission
+  // (g) Empty-prompt composer submission triggers God Mode with default prompt
   let autoRunCalls = 0;
   let lastAutoPrompt = '';
   spSandbox.fetch = async (_url, opts) => {
@@ -3490,41 +3450,20 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
       status: 200,
       text: async () =>
         JSON.stringify({
-          choices: [{ message: { role: 'assistant', content: '```python\nprint("ok")\n```' } }],
+          choices: [{ message: { role: 'assistant', content: 'ok' } }],
         }),
     };
   };
 
-  // Normal mode ignores empty submit
-  spApi.setConfigForTest({ provider: 'ollama', incognitoMode: false, solverMode: false });
-  getSpEl('prompt-input').value = '   ';
-  await getSpEl('composer').listeners.submit({ preventDefault() {} });
-  assert.equal(autoRunCalls, 0, 'Normal mode must ignore empty prompt submit');
-
-  // God Mode ignores empty submit
-  spApi.setConfigForTest({ incognitoMode: true, solverMode: false });
   getSpEl('prompt-input').value = '';
   await getSpEl('composer').listeners.submit({ preventDefault() {} });
-  assert.equal(autoRunCalls, 0, 'God Mode must ignore empty prompt submit');
-
-  // Toggling Solver Mode ON auto-triggers runAgent with default tab-inspection prompt
-  spApi.setConfigForTest({ incognitoMode: false, solverMode: false });
-  solverEl.checked = true;
-  await solverEl.listeners.change();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(autoRunCalls, 1, 'Toggling Solver Mode ON with valid config must auto-trigger runAgent');
+  assert.equal(autoRunCalls, 1, 'God Mode must run with default prompt on empty submit');
   assert.equal(
     lastAutoPrompt,
-    'Inspect the active tab and solve the problem statement.',
-    'Auto-run must use default tab-inspection prompt',
+    'Inspect the active tab, classify the task (Problem solving, High Level Design, or Lower Level Design), and provide the complete response.',
+    'Empty submit must use God Mode default prompt',
   );
-
-  // Empty-prompt composer submit in Solver Mode triggers runAgent with default prompt
-  getSpEl('prompt-input').value = '';
-  await getSpEl('composer').listeners.submit({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(autoRunCalls, 2, 'Empty-prompt submit in Solver Mode must trigger runAgent');
-  assert.equal(lastAutoPrompt, 'Inspect the active tab and solve the problem statement.');
 });
 
 const failedCount = results.filter((r) => !r.ok).length;

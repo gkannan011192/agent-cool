@@ -96,8 +96,8 @@
 
       <main id="chat-log" class="chat-log" aria-live="polite">
         <div class="empty-state">
-          <p class="empty-title">Autonomous Tab Agent</p>
-          <p class="empty-sub">Ask AgentHelper to inspect, summarize, fill forms, click elements, or extract structured data from your active browser tab.</p>
+          <p class="empty-title">God Mode Tab Agent</p>
+          <p class="empty-sub">Ask AgentHelper to silently inspect and extract data from your active browser tab without modifying the page.</p>
         </div>
       </main>
 
@@ -117,26 +117,10 @@
           id="prompt-input"
           rows="2"
           aria-label="Instruct the agent on this tab"
-          placeholder="Instruct the agent on this tab... (Enter to run, Shift+Enter for newline)"
+          placeholder="Instruct the agent, or press Run to inspect... (Enter to run, Shift+Enter for newline)"
         ></textarea>
         <div class="composer-row">
-          <span id="step-status" class="muted" aria-live="polite">Autonomous mode</span>
-          <div class="mode-toggles">
-            <label
-              class="incognito-toggle"
-              title="God Mode: silent, read-only, zero page overlay/DOM stamps, unlimited steps"
-            >
-              <input id="incognito-toggle" type="checkbox" />
-              <span>God Mode</span>
-            </label>
-            <label
-              class="incognito-toggle"
-              title="Solver Mode: inspects active tab &amp; solves problem statements in Python"
-            >
-              <input id="solver-toggle" type="checkbox" />
-              <span>Solver Mode</span>
-            </label>
-          </div>
+          <span id="step-status" class="muted" aria-live="polite">God mode</span>
           <button id="stop-btn" class="btn-danger hidden" type="button">Stop</button>
           <button id="send-btn" class="btn-primary" type="submit">Run</button>
         </div>
