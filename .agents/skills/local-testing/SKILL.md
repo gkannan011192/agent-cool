@@ -66,9 +66,18 @@ When changes affect manifests, packaging, browser-specific APIs, or real LLM pro
   - LM Studio: enable **CORS** in Local Server settings (port `1234`).
 - **DevTools consoles:** Check the service worker, side panel, and active tab consoles for any browser-specific warnings or CSP messages.
 
-## 5. Validation Criteria
+## 5. God Mode Zero-Footprint Isolation Check (PR Requirement)
+
+Run the dedicated `god-mode-isolation-testing` suite to verify in real Chrome that God Mode produces zero DOM mutations, zero injected overlay/attribute nodes, zero synthetic input/pointer events, zero extension-triggered focus shifts, and blocks mutating/tab-switching tools:
+
+```bash
+node .agents/skills/god-mode-isolation-testing/scripts/verify-god-mode-isolation.mjs
+```
+
+## 6. Validation Criteria
 
 Do not mark a feature as tested until:
 1. `node .agents/skills/local-testing/scripts/verify-extension.mjs` exits `0` with all checks passing.
-2. `node .agents/skills/local-testing/scripts/live-browser-test.mjs` exits `0` with all live Chrome E2E checks passing.
-3. Any new feature-specific assertions pass, and any untested browser targets (Firefox/Safari/live cloud APIs) are explicitly noted in your summary.
+2. `node .agents/skills/god-mode-isolation-testing/scripts/verify-god-mode-isolation.mjs` exits `0` with `6/6` checks passing.
+3. `node .agents/skills/local-testing/scripts/live-browser-test.mjs` exits `0` with all live Chrome E2E checks passing (when interactive/non-God-Mode flows are under test).
+4. Any new feature-specific assertions pass, and any untested browser targets (Firefox/Safari/live cloud APIs) are explicitly noted in your summary.
