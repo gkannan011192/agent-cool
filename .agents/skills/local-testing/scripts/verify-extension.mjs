@@ -3252,6 +3252,7 @@ await check('Incognito Coding Mode VM tests (toolset, prompt, hidden steps, zero
   assert.ok(incPrompt.includes('functional and non-functional'), 'God Mode prompt must extract functional and non-functional objectives');
   assert.ok(incPrompt.includes('ONLY include programming language code blocks when the task is 1) Problem solving'), 'God Mode prompt must forbid code outside Problem solving');
   assert.ok(incPrompt.includes('Back-of-the-Napkin Calculations'), 'God Mode prompt must require Back-of-the-Napkin Calculations for HLD');
+  assert.ok(incPrompt.includes('system-design'), 'God Mode prompt must reference system-design skill for HLD');
   assert.ok(incPrompt.includes('Inside the Mermaid diagram node labels themselves'), 'God Mode prompt must embed cloud/DB options inside HLD Mermaid diagram');
   assert.ok(incPrompt.includes('design-pattern-review'), 'God Mode prompt must reference design-pattern-review skill for LLD');
   assert.ok(incPrompt.includes('classDiagram') && incPrompt.includes('<<Strategy>>'), 'God Mode prompt must emphasize class diagrams with pattern annotations for LLD');
