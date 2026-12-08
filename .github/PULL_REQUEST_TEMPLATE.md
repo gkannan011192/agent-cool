@@ -24,7 +24,8 @@
 
 ## Testing Evidence
 
-- [ ] `node .agents/skills/local-testing/scripts/verify-extension.mjs` passed (`__/7`)
+- [ ] `node .agents/skills/local-testing/scripts/verify-extension.mjs` passed (`__/13`)
+- [ ] `node .agents/skills/god-mode-isolation-testing/scripts/verify-god-mode-isolation.mjs` passed (`__/6`) _(required for every PR)_
 - [ ] `node .agents/skills/local-testing/scripts/live-browser-test.mjs` passed (`__/__`)
 - [ ] Added/updated tests covering the new or changed behavior
 - [ ] Tested manually in browser(s): Chrome / Firefox / Safari _(note any untested targets)_

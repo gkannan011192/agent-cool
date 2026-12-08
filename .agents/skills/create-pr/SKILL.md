@@ -43,14 +43,16 @@ Every change in the PR must have a corresponding `.gif` saved under `docs/demos/
 
 ## 3. Run Required Testing Evidence
 
-Before opening the PR, run the `local-testing` verification suites on the exact final diff and record exact pass counts:
+Before opening the PR, run the `local-testing` and `god-mode-isolation-testing` verification suites on the exact final diff and record exact pass counts:
 
 ```bash
 node .agents/skills/local-testing/scripts/verify-extension.mjs
+node .agents/skills/god-mode-isolation-testing/scripts/verify-god-mode-isolation.mjs
 node .agents/skills/local-testing/scripts/live-browser-test.mjs
 ```
 
-- For doc/template-only PRs that do not modify extension runtime code, run `verify-extension.mjs` and note why live browser tests were unchanged or skipped.
+- `verify-extension.mjs` and `verify-god-mode-isolation.mjs` are **required to pass on every PR** to ensure God Mode maintains zero DOM mutations, zero synthetic input events, and zero extension-triggered focus/tab shifts.
+- For doc/template-only PRs that do not modify extension runtime code, run `verify-extension.mjs` and `verify-god-mode-isolation.mjs`, and note why `live-browser-test.mjs` was unchanged or skipped.
 - Explicitly note any untested targets (e.g., Firefox, Safari, live cloud LLM endpoints).
 
 ## 4. Fill Out `.github/PULL_REQUEST_TEMPLATE.md`
